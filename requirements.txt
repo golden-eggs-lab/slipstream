@@ -1,0 +1,25 @@
+# Retrieval + evaluation dependencies for Slipstream.
+#
+# The modified vLLM is installed SEPARATELY (it is a source build that pulls in
+# torch + transformers):   pip install -e vllm-slipstream/
+#
+# pymilvus is NOT listed here — it is only needed to (re)build indexes from Milvus
+# via experiments/index_build/, not to run the evals against a prebuilt FAISS index.
+
+# --- retrieval + benchmark drivers ---
+faiss-cpu                 # ANN retrieval (IVF / HNSW / Flat); use faiss-gpu if preferred
+annoy                     # Annoy index family
+sentence-transformers     # bge-large-en-v1.5 query/doc embedding
+numpy
+pyyaml
+tqdm
+
+# --- evaluation / quality judge ---
+datasets                  # benchmark loading
+pandas
+rouge-score
+bert-score
+ragas                     # offline factual-correctness judge
+openai                    # LLM-as-judge client
+networkx                  # GraphRAG (KG2RAG) knowledge graph
+matplotlib                # overhead study plot

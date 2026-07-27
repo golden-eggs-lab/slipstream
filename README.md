@@ -1,0 +1,148 @@
+# Slipstream — Pipelined Query Processing for RAG over Vector Databases
+
+Slipstream pipelines the two subsystems of a RAG request **within a single request**:
+a CPU **retrieval subsystem** (approximate-nearest-neighbor search over a vector index)
+and a GPU **generation subsystem** (a decoder-only LLM). Conventional RAG runs them
+serially — retrieve to completion, *then* generate — leaving each hardware resource idle
+for much of the request. Slipstream instead **overlaps** them: it makes one ANN search
+*resumable* so it can stream newly-found records while generation is in flight, and
+modifies the serving engine to **inject** those records into an in-flight decode without
+restarting inference. Retrieval and generation then run concurrently.
+
+Slipstream makes a fine-grained modification *inside* each subsystem (not just
+orchestration around them):
+
+| Paper component | Where it lives in this release |
+|---|---|
+| **§4.1 Streaming retrieval** — one resumable ANN search that emits its top-*K* incrementally, widening its budget `b_low → b_high` while reusing (not recomputing) prior work | `slipstream/` — the per-index-family resumable state machines |
+| **§4.2 Mid-decode context integration** — admit retrieved docs into an in-flight decode via a reserved `[D][PAD][Q]` layout, RoPE-lossless, no re-prefill | `vllm-slipstream/` — the modified vLLM (`v1/kv_injection.py` + `v1/worker/gpu_model_runner.py`); driven by `slipstream/eval_common.py` |
+| **§4.3 Periodic injection** — emit one `D'` chunk per fixed search-budget step `Δb`, coordinating the two subsystems under heterogeneous rates | `slipstream/eval_common.py` (emission cadence) + the per-benchmark drivers |
+
+Terminology used in the paper and figures: **Small-context** (cheap `b_low` retrieval) ·
+**Full-context** (expensive `b_high` retrieval) · **Slipstream** (our streamed method).
+
+---
+
+## Repository layout
+
+```
+slipstream-release/
+├── env.sh                  # source this: puts slipstream/ + experiments/ on PYTHONPATH
+├── vllm-slipstream/        # PART 1 — the modified vLLM (source tree; buildable; import name stays `vllm`)
+│   └── SLIPSTREAM_CHANGES/ # exactly what we changed vs upstream: 8-file diff + slipstream.patch
+├── slipstream/             # PART 2 — the core method (a flat import namespace)
+│   ├── hnsw_streaming.py        # HNSW resumable graph walk (native efSearch) + faiss view builder
+│   ├── annoy_walk.py            # Annoy .bin tree-walk state machine (true incremental)
+│   ├── annoy_streaming.py       # Annoy resumable streaming state
+│   ├── lsh_streaming.py         # LSH resumable multi-table streaming state
+│   ├── flat_streaming.py        # Flat/brute resumable partition scan
+│   ├── compactds_retrieval.py   # IVF-PQ (FAISS) retrieval + streaming_advance/top (shared IVF layer; name is historical)
+│   ├── eval_common.py           # THE shared harness: run_masked_pad_streaming_inject, [D][PAD][Q] split, periodic emission
+│   └── eval_short_qa_common.py  # shared EM/F1 + CoT-answer extraction
+└── experiments/            # PART 3 — reproduce the paper (see experiments/README)
+    ├── benchmarks/         # all eval drivers (shared import web; one per benchmark)
+    ├── index_build/        # build the ANN indexes / corpora the drivers read
+    ├── runners/            # config-driven launcher (run_exp.py) + aggregate → CSV
+    ├── analysis/           # benchmark-agnostic result tools (report, quality judge)
+    ├── configs/            # per-benchmark retrieval budgets K/K' (YAML = ground truth)
+    └── studies/            # dedicated code per paper experiment:
+        ├── cross-index/  piperag/  overhead/  db-scaling/  rope-shift/   # each a script
+        └── sensitivity/  ablation/                                       # README-only (drivers + config)
+```
+
+**Why the two-directory split needs `env.sh`:** every script uses bare top-level imports
+(`import eval_common`) rather than package paths. The per-benchmark drivers in
+`experiments/` import the library in `slipstream/` by name, so both dirs must be on
+`PYTHONPATH`. `source env.sh` sets that up; figure scripts self-bootstrap their own dir.
+
+---
+
+## The vLLM change, precisely
+
+Slipstream's serving-engine change is **8 files, +2162 / −4 lines** over the upstream base
+(`vllm-slipstream/SLIPSTREAM_CHANGES/` has the full patch + changed-file summary). The substance:
+
+- **`vllm/v1/kv_injection.py`** (new, 231 lines) — the external-KV-block injection primitive.
+- **`vllm/v1/worker/gpu_model_runner.py`** (+1384) — SkipPAD reserved-padding prefill, the
+  mid-decode injection into reserved PAD slots, shadow-attend-D, and the O(1) decode fast path.
+- **`vllm/v1/engine/core.py`** (+396) + `core_client.py`, `sched/scheduler.py`, `sched/output.py`,
+  `request.py`, `engine/__init__.py` — the request/scheduler plumbing that carries injections.
+
+Build it like any vLLM source checkout (see `vllm-slipstream/README.md`); it is a drop-in replacement
+for the stock engine.
+
+---
+
+## Implementation provenance
+
+- **vLLM** — `vllm-slipstream/` is the upstream vLLM source tree vendored unchanged, plus our
+  additions. `vllm-slipstream/SLIPSTREAM_CHANGES/slipstream.patch` is the exact diff against the
+  upstream base commit (8 files, +2162 / −4); the import name stays `vllm`.
+- **One shared harness — methods are flags, not forks.** The three methods (Small-context /
+  Full-context / Slipstream) and the paper's ablations (`wo_attn`, `wo_stream`) are the *same*
+  drivers run under different env/config, defined in `experiments/configs/methods.yaml`; the
+  baseline branches do not modify the method logic. In the core code each option is tagged
+  `[★ADOPTED]` / `[⊘ABLATION]` / `[✗DEV-ONLY]`, so what the paper system actually runs is explicit.
+- **Faithful ports** — the GraphRAG (KG2RAG) and PipeRAG comparison drivers are faithful ports of
+  the respective methods' specifications; the streaming-retrieval state machines wrap the standard
+  FAISS / Annoy / LSH libraries and change only the search-resumption logic.
+
+---
+
+## Setup
+
+1. **Build & install the modified vLLM** — the same source build as upstream vLLM (compiles CUDA
+   kernels; needs a CUDA toolchain + a compatible GPU). It installs under the import name `vllm`
+   and pulls in `torch` / `transformers`:
+   ```bash
+   pip install -e vllm-slipstream/
+   ```
+2. **Retrieval + evaluation dependencies** — a separate list from vLLM (no `torch` /
+   `transformers` here; those come in with the vLLM install above):
+   ```bash
+   pip install -r requirements.txt
+   ```
+   Rebuilding indexes from Milvus via `experiments/index_build/` additionally needs
+   `pip install pymilvus` — not required to run the evals against a prebuilt FAISS index.
+3. **Put the code on `PYTHONPATH`** (`slipstream/` + `experiments/benchmarks/`):
+   ```bash
+   source env.sh
+   ```
+
+## Running
+
+```bash
+source env.sh                       # PYTHONPATH for slipstream/ + experiments/
+# a per-benchmark eval (needs the built vLLM engine + a prebuilt index; see caveats)
+python experiments/benchmarks/eval_nq.py --help
+# (result numbers are reported in the paper; raw results are not shipped — see caveats)
+```
+
+## Experiments
+
+Each paper experiment maps to code as follows. Methods are selected via
+`experiments/configs/methods.yaml`; the matrix experiments run through `runners/run_exp.py`, the
+rest are standalone under `experiments/studies/` (see `experiments/README.md`).
+
+| Paper | Reproduce with |
+|---|---|
+| **Exp 1** — main comparison (Fig. exp1-bars, agent-bars) | `runners/run_exp.py configs/main.yaml` → the `benchmarks/eval_*` drivers |
+| **Exp 2** — cross-index (Fig. exp2-bars) | `runners/run_exp.py configs/cross_index.yaml`; aggregate via `studies/cross-index/` |
+| **Exp 3** — PipeRAG comparison | `benchmarks/eval_piperag_{genq,hotpot}.py`; analysis in `studies/piperag/` |
+| **Exp 4** — ablation (chunk-cure + wo_attn) | `methods.yaml` `wo_stream` / `wo_attn` via `run_exp`; see `studies/ablation/` |
+| **Exp 5** — overhead (streaming == one-shot) | `studies/overhead/streaming_overhead.py` |
+| **Exp 6** — sensitivity (nprobe / K·K′ / batch) | `studies/sensitivity/sweep.sh` |
+| **Exp 7** — DB-size scaling | `studies/db-scaling/build_downsampled_corpus.py` + `run_exp` |
+| RoPE-shift justification (table) | `studies/rope-shift/rope_shift.py` |
+
+## Caveats / what is NOT included
+- **No data, indexes, or results.** The corpora (`faiss_wiki`, `compactds`, ALCE, …), prebuilt ANN
+  indexes, and result files (per-query `.jsonl` and the aggregated CSV/JSON) live outside this
+  release — the paper reports the numbers. Shipped instead: the retrieval-budget configs under
+  `experiments/configs/*.yaml` (the ground-truth experiment definitions). The figure/plot-generation
+  code is also intentionally not shipped (this is a code release).
+- **Paths are currently absolute** to the original research environment
+  (`/path/to/RAG/data/...`). Adjust them (or symlink a data root) before
+  running the drivers.
+- **The earlier offline-KV / Milvus lineage is intentionally omitted** — the released code is
+  the streaming (Branch-4) method described in the paper. It does not depend on that lineage.

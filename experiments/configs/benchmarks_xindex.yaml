@@ -1,0 +1,117 @@
+# Exp B (cross-index): the 3 ablation benches on HNSW / Annoy / LSH.
+# IVF is exp1 (reuse ours/baseline/static; wo_stream from exp4) — NOT re-run here.
+# All variants share the same corpus (doc_ids/texts); only the ANN structure differs.
+# Per-index low/high are the calibrated operating points from existing scripts:
+#   HNSW efSearch 32/256 · Annoy search_k 2000/20000 · LSH probes 4/16.
+# Annoy/LSH use index.hnsw as the vector store + their own ANN file via extra_args.
+
+# ───────────────────────── NQ-open (wiki) ─────────────────────────
+nq_open_hnsw:
+  eval_script: experiments/benchmarks/eval_nq.py
+  index: data/faiss_wiki/index.hnsw
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  primary_metric: em
+  secondary_metrics: [tok_f1]
+  category: rag_short
+  hyperparams: {nprobe_low: 32, nprobe_high: 256, top_k: 1, top_k_dp: 2, max_d_prime: 64}
+  extra_args: ""
+
+nq_open_annoy:
+  eval_script: experiments/benchmarks/eval_nq.py
+  index: data/faiss_wiki/index.hnsw
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  primary_metric: em
+  secondary_metrics: [tok_f1]
+  category: rag_short
+  hyperparams: {nprobe_low: 2000, nprobe_high: 20000, top_k: 1, top_k_dp: 2, max_d_prime: 64}
+  extra_args: "--annoy-path data/faiss_wiki/annoy/annoy_full_20trees.bin --annoy-metric dot"
+
+nq_open_lsh:
+  eval_script: experiments/benchmarks/eval_nq.py
+  index: data/faiss_wiki/index.hnsw
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  primary_metric: em
+  secondary_metrics: [tok_f1]
+  category: rag_short
+  hyperparams: {nprobe_low: 4, nprobe_high: 16, top_k: 1, top_k_dp: 2, max_d_prime: 64}
+  extra_args: "--lsh-path data/faiss_wiki/lsh/lsh_128x14.pkl"
+
+# ───────────────────────── ASQA (wiki) ─────────────────────────
+asqa_hnsw:
+  eval_script: experiments/benchmarks/eval_asqa.py
+  index: data/faiss_wiki/index.hnsw
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  primary_metric: dr
+  secondary_metrics: [rouge_l, disambig]
+  category: rag_long
+  hyperparams: {nprobe_low: 32, nprobe_high: 256, top_k: 3, top_k_dp: 2, max_d_prime: 64}
+  extra_args: ""
+
+asqa_annoy:
+  eval_script: experiments/benchmarks/eval_asqa.py
+  index: data/faiss_wiki/index.hnsw
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  primary_metric: dr
+  secondary_metrics: [rouge_l, disambig]
+  category: rag_long
+  hyperparams: {nprobe_low: 2000, nprobe_high: 20000, top_k: 3, top_k_dp: 2, max_d_prime: 64}
+  extra_args: "--annoy-path data/faiss_wiki/annoy/annoy_full_20trees.bin --annoy-metric dot"
+
+asqa_lsh:
+  eval_script: experiments/benchmarks/eval_asqa.py
+  index: data/faiss_wiki/index.hnsw
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  primary_metric: dr
+  secondary_metrics: [rouge_l, disambig]
+  category: rag_long
+  hyperparams: {nprobe_low: 4, nprobe_high: 16, top_k: 3, top_k_dp: 2, max_d_prime: 64}
+  extra_args: "--lsh-path data/faiss_wiki/lsh/lsh_128x14.pkl"
+
+# ───────────────────────── MTRAG (mtrag corpus, multi-turn) ─────────────────────────
+mtrag_hnsw:
+  eval_script: experiments/benchmarks/eval_mtrag_stream.py
+  index: data/faiss_mtrag/index.hnsw
+  doc_ids: data/faiss_mtrag/doc_ids.txt
+  texts: data/faiss_mtrag/texts.jsonl
+  n_examples: 500
+  primary_metric: tok_f1
+  secondary_metrics: [em]
+  category: rag_multiround
+  hyperparams: {nprobe_low: 32, nprobe_high: 256, top_k: 3, top_k_dp: 4, max_d_prime: 224}
+  extra_args: "--multi-turn --max-model-len 8192"
+
+mtrag_annoy:
+  eval_script: experiments/benchmarks/eval_mtrag_stream.py
+  index: data/faiss_mtrag/index.hnsw
+  doc_ids: data/faiss_mtrag/doc_ids.txt
+  texts: data/faiss_mtrag/texts.jsonl
+  n_examples: 500
+  primary_metric: tok_f1
+  secondary_metrics: [em]
+  category: rag_multiround
+  hyperparams: {nprobe_low: 2000, nprobe_high: 20000, top_k: 3, top_k_dp: 4, max_d_prime: 224}
+  extra_args: "--multi-turn --max-model-len 8192 --annoy-path data/faiss_mtrag/annoy/annoy_full_20trees.bin --annoy-metric dot"
+
+mtrag_lsh:
+  eval_script: experiments/benchmarks/eval_mtrag_stream.py
+  index: data/faiss_mtrag/index.hnsw
+  doc_ids: data/faiss_mtrag/doc_ids.txt
+  texts: data/faiss_mtrag/texts.jsonl
+  n_examples: 500
+  primary_metric: tok_f1
+  secondary_metrics: [em]
+  category: rag_multiround
+  hyperparams: {nprobe_low: 4, nprobe_high: 16, top_k: 3, top_k_dp: 4, max_d_prime: 224}
+  extra_args: "--multi-turn --max-model-len 8192 --lsh-path data/faiss_mtrag/lsh/lsh_128x14.pkl"

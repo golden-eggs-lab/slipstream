@@ -1,0 +1,206 @@
+# Benchmarks for Exp 1 Main E2E (Phase 1).
+# Each bench:
+#   - eval_script: path to experiments/benchmarks/eval_*.py
+#   - index/doc_ids/texts: retrieval data (paths relative to repo root)
+#   - n_examples: how many examples to evaluate
+#   - cot: whether prompt uses chain-of-thought decode
+#   - primary_metric / secondary_metrics: keys present in eval output JSON
+#   - hyperparams: per-bench (K, K', nprobe_low, nprobe_high, max_d_prime)
+#   - extra_args: additional CLI flags appended to eval script invocation
+#   - apc_safe: whether SKIPPAD_INJECTION_AWARE_APC=1 is safe (default true)
+
+nq_open:
+  eval_script: experiments/benchmarks/eval_nq.py            # TODO: implement
+  index: data/faiss_wiki/index.ivf
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  cot: true                                    # CoT (decode too short otherwise)
+  primary_metric: em
+  secondary_metrics: [tok_f1, recall_d, recall_d_dp]
+  category: rag_short
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 1
+    top_k_dp: 2
+    max_d_prime: 64                            # PAD blocks (1024 tokens) — verify via calibration
+  # c5=K1Kp2 (was K3Kp2): static(3 docs) > baseline(K=1) for all 4 LLMs (+0.020..+0.103).
+  # K=1 is NQ's best baseline, so anchor is clean (static beats best baseline). See trivia_k5kp2_anchor.
+  extra_args: ""
+
+triviaqa:
+  eval_script: experiments/benchmarks/eval_triviaqa.py
+  index: data/faiss_wiki/index.ivf
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  cot: true
+  primary_metric: em
+  secondary_metrics: [tok_f1, recall_d, recall_d_dp]
+  category: rag_short
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 256
+    top_k: 5
+    top_k_dp: 2
+    max_d_prime: 64
+  # K5Kp2 (was K3Kp4): K=5 baseline sits in the doc-count valley, static (7 docs)
+  # clears it → static>baseline anchor holds for all 4 LLMs (8b +0.069 .. 70b +0.057).
+  # eval_triviaqa.py auto-uses random sample (seed=42) when max_examples < total.
+  # Without this, first 500 are all tc_* source (Crossword), missing qg_* (QuizGuess).
+  extra_args: ""
+
+hotpot_stream:
+  eval_script: experiments/benchmarks/eval_hotpot_stream.py
+  index: data/faiss_wiki/index.ivf
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  cot: false                                   # no CoT (per discussion 2026-06-05)
+  primary_metric: tok_f1
+  secondary_metrics: [em, recall_d, recall_d_dp]
+  category: rag_short
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 2
+    top_k_dp: 2
+    max_d_prime: 64
+  extra_args: "--type bridge"
+
+asqa:
+  eval_script: experiments/benchmarks/eval_asqa.py
+  index: data/faiss_wiki/index.ivf
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  cot: false
+  primary_metric: dr
+  secondary_metrics: [rouge_l, disambig, recall_d, recall_d_dp]
+  # TODO: add alce_citp, alce_citr via post-hoc judge (see alce_citation_eval.py stub)
+  category: rag_long
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 3
+    top_k_dp: 2
+    max_d_prime: 64
+  extra_args: ""
+  # ALCE citation metrics (alce_citp, alce_citr) require post-hoc judge —
+  # see paper_experiments/runners/alce_citation_eval.py (stub).
+
+mtrag:
+  eval_script: experiments/benchmarks/eval_mtrag_stream.py
+  # Uses data/faiss_mtrag/ which the eval script picks up via its DEFAULT_INDEX/etc.
+  index: data/faiss_mtrag/index.ivf
+  doc_ids: data/faiss_mtrag/doc_ids.txt
+  texts: data/faiss_mtrag/texts.jsonl
+  n_examples: 500
+  cot: false
+  primary_metric: tok_f1
+  secondary_metrics: [em, recall_d, recall_d_dp]
+  category: rag_multiround
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 256
+    top_k: 3
+    top_k_dp: 4
+    max_d_prime: 224                           # calibrated p95 needs 211, round to 224 for headroom (3584 tokens)
+  extra_args: "--multi-turn --max-model-len 8192"
+  apc_safe: true                                # works post-fix; rare hang covered by resume
+
+mmlu_pro:
+  eval_script: experiments/benchmarks/eval_mmlupro.py
+  # Uses CompactDS — path hardcoded in scripts/compactds_retrieval.py.
+  # Verified assembled (108GB file present 2026-06-05).
+  n_examples: 200                                # stratified across 14 categories
+  cot: true
+  primary_metric: correct
+  secondary_metrics: [tot_qid]
+  category: reasoning
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 3
+    top_k_dp: 4
+    max_d_prime: 256                            # CompactDS docs p95=1020 tok, K+K'=7 docs needs ≥4096 tok PAD; 128 was silently truncating
+  # IMPORTANT: --stratified-sample forces balanced 14-category sampling.
+  # MMLU-Pro dataset is SORTED by category (first 200 = all business, last 200
+  # = all engineering). Without stratified, first-N would be 1 category only.
+  extra_args: "--retrieval-mode live --stratified-sample"
+
+gpqa:
+  eval_script: experiments/benchmarks/eval_gpqa.py
+  # Uses CompactDS — same as mmlu_pro
+  n_examples: 198                              # full GPQA diamond
+  cot: true
+  primary_metric: tot_qid
+  secondary_metrics: [correct]
+  category: reasoning
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 3
+    top_k_dp: 4
+    max_d_prime: 256                            # same as mmlu_pro — CompactDS docs are long
+  extra_args: "--retrieval-mode live"
+# Phase 2 benchmark additions — NOT auto-loaded by exp.yaml.
+# Copy these entries into benchmarks.yaml when launching Phase 2.
+#
+# All 3 use pre-retrieved docs from their own datasets (no FAISS retrieval —
+# their corpora aren't in our Wikipedia index). Branch ④ streams D' chunks
+# from each dataset's pre-ranked candidate list.
+
+topiocqa:
+  eval_script: experiments/benchmarks/eval_topiocqa.py
+  index: data/faiss_wiki/index.ivf       # uses Wikipedia (same as ASQA / NQ)
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 500
+  cot: false
+  primary_metric: tok_f1
+  secondary_metrics: [em, recall_d_dp]
+  category: rag_multiround
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 3
+    top_k_dp: 2
+    max_d_prime: 64    # short wiki passages
+  extra_args: "--multi-turn --max-model-len 8192"
+  apc_safe: true
+
+eli5:
+  eval_script: experiments/benchmarks/eval_eli5.py
+  # Uses dataset's pre-retrieved BM25 docs (no FAISS needed).
+  n_examples: 500              # 1000 total; sampling first-500 OK (random order)
+  cot: false
+  primary_metric: claim_recall_kw
+  secondary_metrics: [rouge_l, tok_f1, recall_d_dp]
+  category: rag_long
+  hyperparams:
+    nprobe_low: 4              # unused — no FAISS
+    nprobe_high: 64             # unused — no FAISS
+    top_k: 3
+    top_k_dp: 2
+    max_d_prime: 384           # ELI5 docs ~200-500 tok; safe budget
+  extra_args: "--max-model-len 8192"
+  # ALCE Citation metrics (Citation Precision / Recall, MAUVE) deferred to
+  # post-hoc LLM judge (alce_citation_eval.py).
+
+long2rag:
+  eval_script: experiments/benchmarks/eval_long2rag.py
+  n_examples: 280              # full dataset
+  cot: false
+  primary_metric: kpr_kw       # Key Point Recall (keyword proxy)
+  secondary_metrics: [rouge_l, recall_d_dp]
+  category: rag_long
+  hyperparams:
+    nprobe_low: 4              # unused
+    nprobe_high: 64             # unused
+    top_k: 3
+    top_k_dp: 2                # only 5 docs total in dataset
+    max_d_prime: 512           # long docs (avg 4K tok each, K' inject is big)
+  extra_args: "--max-model-len 16384"   # docs avg 4K tokens; need long context
+  # KPR via LLM judge deferred to post-hoc judge (kpr_llm).

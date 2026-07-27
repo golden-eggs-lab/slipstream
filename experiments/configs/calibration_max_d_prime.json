@@ -1,0 +1,40 @@
+{
+  "asqa": {
+    "stats": {
+      "n_sampled": 50,
+      "min": 7,
+      "p50": 50,
+      "p90": 115,
+      "p95": 123,
+      "p99": 168,
+      "max": 185,
+      "mean": 57.44
+    },
+    "top_k": 3,
+    "top_k_dp": 2,
+    "safety_factor": 1.5,
+    "recommended_blocks": 58,
+    "recommended_tokens": 928,
+    "current_blocks": 64,
+    "sufficient": true
+  },
+  "mtrag": {
+    "stats": {
+      "n_sampled": 50,
+      "min": 33,
+      "p50": 168,
+      "p90": 440,
+      "p95": 449,
+      "p99": 498,
+      "max": 514,
+      "mean": 211.98
+    },
+    "top_k": 3,
+    "top_k_dp": 2,
+    "safety_factor": 1.5,
+    "recommended_blocks": 211,
+    "recommended_tokens": 3376,
+    "current_blocks": 144,
+    "sufficient": false
+  }
+}

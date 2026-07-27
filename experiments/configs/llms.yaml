@@ -1,0 +1,31 @@
+# LLMs for Exp 1. All paths must exist in hf_cache.
+# tp: tensor parallel size (1 for single-GPU, 2 for cross-GPU 70B/72B)
+# gpu_mem_util: vLLM gpu_memory_utilization (default 0.85; raise for fit-tight large models)
+
+llama-8b:
+  display_name: "Llama-3.1-8B-Instruct"
+  model_path: /path/to/hf_cache/hub/models--meta-llama--Meta-Llama-3.1-8B-Instruct/snapshots/0e9e39f249a16976918f6564b8830bc894c89659
+  tp: 1
+  gpu_mem_util: 0.85
+  preferred_gpus: [0]   # can run on either; spec is hint for scheduler
+
+qwen-32b:
+  display_name: "Qwen2.5-32B-Instruct"
+  model_path: /path/to/hf_cache/hub/models--Qwen--Qwen2.5-32B-Instruct
+  tp: 1
+  gpu_mem_util: 0.85
+  preferred_gpus: [1]
+
+qwen-72b:
+  display_name: "Qwen2.5-72B-Instruct"
+  model_path: /path/to/hf_cache/hub/models--Qwen--Qwen2.5-72B-Instruct/snapshots/495f39366efef23836d0cfae4fbe635880d2be31
+  tp: 2
+  gpu_mem_util: 0.85
+  preferred_gpus: [0, 1]
+
+llama-70b:
+  display_name: "Llama-3.1-70B-Instruct"
+  model_path: /path/to/hf_cache/hub/models--meta-llama--Llama-3.1-70B-Instruct/snapshots/1605565b47bb9346c5515c34102e054115b4f98b
+  tp: 2
+  gpu_mem_util: 0.85
+  preferred_gpus: [0, 1]

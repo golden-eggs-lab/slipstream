@@ -1,0 +1,24 @@
+# Exp B: cross-index sweep (HNSW / Annoy / LSH). IVF = reuse exp1.
+exp_id: exp_xindex
+description: "Exp B — 3 ablation benches across HNSW/Annoy/LSH indexes (qwen-32b first)"
+
+benchmarks_yaml: benchmarks_xindex.yaml
+methods_yaml: methods.yaml
+llms_yaml: llms.yaml
+
+benchmarks: []
+methods:    []
+llms:       []
+
+# Warm only (quality + latency); cold not needed for the index-agnostic frontier.
+runs_per_cell:
+  - mode: warm
+    drop_pagecache: false
+    restart_engine: false
+
+results_dir: results/exp_xindex
+logs_dir:    logs/exp_xindex
+
+resume: true
+verify_complete: true
+aggregate_csv: results/exp_xindex/aggregate.csv

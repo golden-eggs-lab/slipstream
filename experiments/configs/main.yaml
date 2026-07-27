@@ -1,0 +1,37 @@
+# Top-level Exp 1 spec. Composes benchmarks × methods × llms × cold/warm.
+exp_id: exp1_main_e2e
+description: "Exp 1 Main Result E2E (Efficiency Quality Frontier)"
+
+# Sub-config files (resolved relative to this file)
+benchmarks_yaml: benchmarks.yaml
+methods_yaml: methods.yaml
+llms_yaml: llms.yaml
+
+# Cells to evaluate (cartesian product of these axes is full sweep)
+# Set as empty list [] to mean "all from yaml"
+benchmarks: []     # default: all benches in benchmarks.yaml
+methods:    []     # default: all methods in methods.yaml
+llms:       []     # default: all llms in llms.yaml
+
+# Each cell runs in 2 modes: cold (drop pagecache + fresh process) + warm (same engine)
+runs_per_cell:
+  - mode: cold
+    drop_pagecache: true
+    restart_engine: true
+  - mode: warm
+    drop_pagecache: false
+    restart_engine: false    # reuse engine from cold run
+
+# Output layout
+results_dir: results/exp1_main_e2e
+logs_dir:    logs/exp1_main_e2e
+# Per-cell result file:  {results_dir}/{bench}__{method}__{llm}__{mode}.jsonl
+# Per-cell log file:     {logs_dir}/{bench}__{method}__{llm}__{mode}.log
+
+# Resume behavior
+resume: true                # if cell jsonl exists and has N records, skip
+                            # if has partial, append from idx+1
+verify_complete: true       # check N records == bench.n_examples on completion
+
+# CSV aggregation
+aggregate_csv: results/exp1_main_e2e/aggregate.csv

@@ -1,0 +1,9 @@
+ vllm/v1/core/sched/output.py       |   44 ++
+ vllm/v1/core/sched/scheduler.py    |   66 +-
+ vllm/v1/engine/__init__.py         |    5 +
+ vllm/v1/engine/core.py             |  396 +++++++++++
+ vllm/v1/engine/core_client.py      |   29 +
+ vllm/v1/kv_injection.py            |  231 ++++++
+ vllm/v1/request.py                 |   11 +
+ vllm/v1/worker/gpu_model_runner.py | 1384 +++++++++++++++++++++++++++++++++++-
+ 8 files changed, 2162 insertions(+), 4 deletions(-)

@@ -1,0 +1,2475 @@
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 209fc2a..7407c61 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -19,6 +19,7 @@ if TYPE_CHECKING:
+     from vllm.multimodal.inputs import MultiModalFeatureSpec
+     from vllm.pooling_params import PoolingParams
+     from vllm.sampling_params import SamplingParams
++    from vllm.v1.kv_injection import ExternalKVBlocks
+     from vllm.v1.request import Request
+ 
+ 
+@@ -35,6 +36,8 @@ class NewRequestData:
+     num_computed_tokens: int
+     lora_request: Optional[LoRARequest]
+     prompt_embeds: Optional[torch.Tensor] = None
++    # Dynamic KV injection: forwarded from Request.external_kv_blocks
++    external_kv_blocks: Optional[ExternalKVBlocks] = None
+ 
+     @classmethod
+     def from_request(
+@@ -52,6 +55,7 @@ class NewRequestData:
+             num_computed_tokens=request.num_computed_tokens,
+             lora_request=request.lora_request,
+             prompt_embeds=request.prompt_embeds,
++            external_kv_blocks=getattr(request, "external_kv_blocks", None),
+         )
+ 
+     def __repr__(self) -> str:
+@@ -164,3 +168,43 @@ class SchedulerOutput:
+ 
+     # KV Cache Connector metadata.
+     kv_connector_metadata: Optional[KVConnectorMetadata] = None
++
++    # Dynamic KV injection for already-running requests (pipeline mode).
++    # Populated by EngineCore.step() from _pending_mid_injections before
++    # the SchedulerOutput is forwarded to the worker.
++    # Maps request_id -> ExternalKVBlocks to write mid-decode.
++    mid_decode_kv_injections: dict[str, "ExternalKVBlocks"] = None  # type: ignore[assignment]
++
++    # Level 4 online KV: GPU→GPU block copy after D' prefill completes.
++    # List of (main_req_id, src_block_ids) tuples.
++    # Worker copies src blocks into main_req's pre-reserved PAD slots.
++    pending_block_remaps: list[tuple[str, list[int]]] = None  # type: ignore[assignment]
++
++    # Q re-prefill: after Q_reprefill request finishes, copy its Q-token KV
++    # slots into the main request's Q positions.  Each entry is a pair of
++    # equal-length lists: (src_slot_ids, dst_slot_ids).
++    pending_q_reprefill_slot_copies: list[tuple[list[int], list[int]]] = None  # type: ignore[assignment]
++
++    # Q inplace re-prefill: re-compute Q KV using main request's block table.
++    # Triggered after D' mid-decode injection so Q sees D+D' in context.
++    # Each entry: (req_id, q_token_ids, q_start_pos).
++    # Processed in gpu_model_runner BEFORE the main forward pass.
++    pending_q_inplace_reprefills: list[tuple[str, list[int], int]] = None  # type: ignore[assignment]
++
++    # Shadow-attend-D: before the shadow D' prefill forward pass, copy main's
++    # first pad_blocks blocks (containing D's KV) into shadow's first pad_blocks
++    # blocks so D' prefill attends to real D (not leftover garbage KV).
++    # Each entry: (shadow_req_id, main_req_id, pad_blocks). One-shot.
++    pending_d_attend_copies: list[tuple[str, str, int]] = None  # type: ignore[assignment]
++
++    def __post_init__(self):
++        if self.mid_decode_kv_injections is None:
++            self.mid_decode_kv_injections = {}
++        if self.pending_block_remaps is None:
++            self.pending_block_remaps = []
++        if self.pending_q_reprefill_slot_copies is None:
++            self.pending_q_reprefill_slot_copies = []
++        if self.pending_q_inplace_reprefills is None:
++            self.pending_q_inplace_reprefills = []
++        if self.pending_d_attend_copies is None:
++            self.pending_d_attend_copies = []
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 2b2cd63..6ec9d19 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -219,6 +219,31 @@ class Scheduler(SchedulerInterface):
+                     self.scheduler_config.long_prefill_token_threshold)
+             num_new_tokens = min(num_new_tokens, token_budget)
+ 
++            # SkipPAD: skip PAD computation entirely. After D prefill,
++            # bump num_computed_tokens past PAD so PAD KV is never computed.
++            # Blocks for PAD are still allocated by allocate_slots (needed
++            # for D' injection later). Q prefill + decode mask PAD from
++            # attention via gpu_model_runner._skip_pad_info.
++            _sp = request.sampling_params
++            _ea = (getattr(_sp, 'extra_args', None) or {}) if _sp else {}
++            _sp_start = _ea.get('_kv_skip_pad_start')
++            if _sp_start is not None:
++                _sp_start = int(_sp_start)
++                _sp_len = int(_ea.get('_kv_skip_pad_len', 0))
++                _sp_end = _sp_start + _sp_len
++                if request.num_computed_tokens < _sp_start:
++                    # Still in D: don't enter PAD region
++                    num_new_tokens = min(
++                        num_new_tokens,
++                        _sp_start - request.num_computed_tokens)
++                elif request.num_computed_tokens < _sp_end:
++                    # At PAD boundary: skip PAD entirely
++                    request.num_computed_tokens = _sp_end
++                    num_new_tokens = (request.num_tokens_with_spec
++                                     + request.num_output_placeholders
++                                     - _sp_end)
++                    num_new_tokens = min(num_new_tokens, token_budget)
++
+             # Make sure the input position does not exceed the max model len.
+             # This is necessary when using spec decoding.
+             num_new_tokens = min(
+@@ -437,6 +462,17 @@ class Scheduler(SchedulerInterface):
+                     num_new_tokens = min(num_new_tokens, token_budget)
+                     assert num_new_tokens > 0
+ 
++                    # SkipPAD: detect pad_start for post-alloc cap.
++                    # We allocate blocks for the FULL sequence (D+PAD+Q)
++                    # so D' injection slots exist, but only SCHEDULE D
++                    # tokens. The RUNNING loop skips PAD + schedules Q.
++                    _sp_w = (getattr(request.sampling_params, 'extra_args',
++                                     None) or {}) if request.sampling_params \
++                        else {}
++                    _sp_start_w = _sp_w.get('_kv_skip_pad_start')
++                    # Save full token count for allocation.
++                    _alloc_new_tokens = num_new_tokens
++
+                     # Schedule encoder inputs.
+                     if request.has_encoder_inputs:
+                         (encoder_inputs_to_schedule, num_new_tokens,
+@@ -468,9 +504,11 @@ class Scheduler(SchedulerInterface):
+                 else:
+                     num_encoder_tokens = 0
+ 
++                # SkipPAD: allocate blocks for full sequence (incl PAD)
++                # so D' injection block slots exist from the start.
+                 new_blocks = self.kv_cache_manager.allocate_slots(
+                     request,
+-                    num_new_tokens + num_external_computed_tokens,
++                    _alloc_new_tokens + num_external_computed_tokens,
+                     num_new_local_computed_tokens,
+                     new_computed_blocks,
+                     num_lookahead_tokens=effective_lookahead_tokens,
+@@ -482,6 +520,27 @@ class Scheduler(SchedulerInterface):
+                     # The request cannot be scheduled.
+                     break
+ 
++                # SkipPAD: schedule D+Q combined (skip PAD from
++                # computation). Blocks already allocated for full
++                # sequence above. If token budget is too small for
++                # D+Q, fall back to D-only (RUNNING loop handles Q).
++                if _sp_start_w is not None:
++                    _sp_start_w = int(_sp_start_w)
++                    _sp_len_w = int(_sp_w.get('_kv_skip_pad_len', 0))
++                    if num_computed_tokens < _sp_start_w:
++                        d_remaining = _sp_start_w - num_computed_tokens
++                        q_total = (request.num_tokens
++                                   - _sp_start_w - _sp_len_w)
++                        combined = d_remaining + q_total
++                        if combined <= num_new_tokens:
++                            # D+Q fits: schedule combined, skip PAD
++                            num_new_tokens = combined
++                            request._skippad_pad_len = _sp_len_w
++                        else:
++                            # Token budget too small: D-only fallback
++                            num_new_tokens = min(
++                                num_new_tokens, d_remaining)
++
+                 # KVTransfer: the connector uses this info to determine
+                 # if a load is needed. Note that
+                 # This information is used to determine if a load is
+@@ -643,6 +702,11 @@ class Scheduler(SchedulerInterface):
+         for req_id, num_scheduled_token in num_scheduled_tokens.items():
+             request = self.requests[req_id]
+             request.num_computed_tokens += num_scheduled_token
++            # SkipPAD: account for skipped PAD in combined D+Q prefill
++            _spl = getattr(request, '_skippad_pad_len', 0)
++            if _spl:
++                request.num_computed_tokens += _spl
++                request._skippad_pad_len = 0
+ 
+             # NOTE: _free_encoder_inputs relies on num_computed_tokens, which
+             # may be updated again in _update_from_output for speculative
+diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
+index 345f5a4..7c349eb 100644
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -185,6 +185,11 @@ class EngineCoreRequestType(enum.Enum):
+     UTILITY = b'\x03'
+     # Sentinel used within EngineCoreProc.
+     EXECUTOR_FAILED = b'\x04'
++    # Dynamic KV injection for a running request (fire-and-forget, no response).
++    INJECT_KV = b'\x05'
++    # Level 4: GPU→GPU block remap after online D' prefill completes.
++    # Payload: (main_req_id: str, d_prime_req_id: str)
++    REMAP_BLOCKS = b'\x06'
+ 
+ 
+ class ReconfigureDistributedRequest(msgspec.Struct):
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index a43042a..9d72493 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -166,6 +166,53 @@ class EngineCore:
+         self.step_fn = (self.step if self.batch_queue is None else
+                         self.step_with_batch_queue)
+ 
++        # Dynamic KV injection: load KV index if env var is set.
++        # Only active inside the EngineCore subprocess where torch is available.
++        self._kv_index: Optional[dict] = None
++        kv_index_path = os.environ.get("VLLM_KV_STORE_INDEX")
++        if kv_index_path:
++            import json as _json
++            with open(kv_index_path) as _f:
++                raw = _json.load(_f)
++            # Resolve relative paths relative to the index file's directory
++            import pathlib as _pathlib
++            _base = _pathlib.Path(kv_index_path).parent
++            for entry in raw.values():
++                p = _pathlib.Path(entry["path"])
++                if not p.is_absolute():
++                    entry["path"] = str(_base / p)
++            self._kv_index = raw
++            logger.info("[KV inject] Loaded KV index with %d docs from %s",
++                        len(raw), kv_index_path)
++
++        # Mid-decode KV injections queued from INJECT_KV messages.
++        # Consumed (and cleared) in step() before forwarding SchedulerOutput.
++        self._pending_mid_injections: dict[str, Any] = {}
++
++        # Level 4: pending GPU→GPU block remaps after online D' prefill.
++        # Each entry: (main_req_id, src_block_ids).
++        self._pending_block_remaps: list[tuple[str, list[int]]] = []
++
++        # Level 4: mapping from d_prime_req_id → (main_req_id, pad_blocks).
++        # Populated in preprocess_add_request when "_kv_target_req_id" is set.
++        # Consumed (auto-remap queued) in step() when D' finishes.
++        self._d_prime_auto_remap: dict[str, tuple[str, int]] = {}
++
++        # Shadow-attend-D: before shadow D' prefill runs, copy main's first
++        # pad_blocks blocks' KV (containing Q_prefix + D) into shadow's first
++        # pad_blocks blocks so D' prefill attends to real D (not garbage).
++        # Populated here; consumed once in gpu_model_runner's new-req loop.
++        self._d_attend_pending: dict[str, tuple[str, int]] = {}
++
++        # Q re-prefill: mapping from q_reprefill_req_id → dict with keys:
++        #   main_req_id, q_start_tok, main_q_start_pos, q_len
++        # Populated in add_request when "_kv_q_reprefill_main_req_id" is set.
++        # Consumed when Q_reprefill finishes (slot copy queued).
++        self._q_reprefill_map: dict[str, dict] = {}
++        # Pending token-level KV slot copies: list of (src_slots, dst_slots).
++        # Consumed in step() by attaching to scheduler_output.
++        self._pending_q_reprefill_slot_copies: list[tuple[list[int], list[int]]] = []
++
+     def _initialize_kv_caches(
+             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
+         start = time.time()
+@@ -240,6 +287,43 @@ class EngineCore:
+             logger.warning("Got kv_transfer_params, but no KVConnector found. "
+                            "Disabling KVTransfer for this request.")
+ 
++        # Level 4: register D' auto-remap AFTER the request is in the
++        # scheduler (same thread as _maybe_auto_remap — no race).
++        extra = (request.sampling_params.extra_args
++                 if request.sampling_params else None)
++        if extra and "_kv_target_req_id" in extra:
++            main_req_id = str(extra["_kv_target_req_id"])
++            pad_blocks = int(extra.get("_d_prime_pad_blocks", 0))
++            self._d_prime_auto_remap[request.request_id] = (
++                main_req_id, pad_blocks)
++            # Shadow-attend-D: also register for one-shot KV copy from main's
++            # first pad_blocks blocks (containing D's KV) into shadow's first
++            # pad_blocks blocks before D' prefill runs. Consumed once in
++            # gpu_model_runner's new-request loop. Enable via env var.
++            if bool(int(os.environ.get("SKIPPAD_SHADOW_ATTEND_D", "0"))):
++                self._d_attend_pending[request.request_id] = (
++                    main_req_id, pad_blocks)
++            logger.info(
++                "[KV remap] D' auto-remap registered: %s → main %s "
++                "(pad_blocks=%d)",
++                request.request_id, main_req_id, pad_blocks)
++
++        if extra and "_kv_q_reprefill_main_req_id" in extra:
++            self._q_reprefill_map[request.request_id] = {
++                "main_req_id":        str(extra["_kv_q_reprefill_main_req_id"]),
++                "q_start_tok":        int(extra.get("_kv_q_reprefill_q_start_tok", 0)),
++                "main_q_start_pos":   int(extra.get("_kv_q_reprefill_main_q_start_pos", 0)),
++                "q_len":              int(extra.get("_kv_q_reprefill_q_len", 0)),
++            }
++            logger.info(
++                "[Q re-prefill] Registered: %s → main %s "
++                "(q_start_tok=%d, main_q_start_pos=%d, q_len=%d)",
++                request.request_id,
++                extra["_kv_q_reprefill_main_req_id"],
++                extra.get("_kv_q_reprefill_q_start_tok", 0),
++                extra.get("_kv_q_reprefill_main_q_start_pos", 0),
++                extra.get("_kv_q_reprefill_q_len", 0))
++
+         self.scheduler.add_request(request)
+ 
+     def abort_requests(self, request_ids: list[str]):
+@@ -281,9 +365,44 @@ class EngineCore:
+         if not self.scheduler.has_requests():
+             return {}, False
+         scheduler_output = self.scheduler.schedule()
++        # Attach any pending mid-decode KV injections so the worker can write
++        # them before the next forward pass.
++        if self._pending_mid_injections:
++            scheduler_output.mid_decode_kv_injections = \
++                self._pending_mid_injections
++            self._pending_mid_injections = {}
++        if self._pending_block_remaps:
++            scheduler_output.pending_block_remaps = self._pending_block_remaps
++            self._pending_block_remaps = []
++        if self._pending_q_reprefill_slot_copies:
++            scheduler_output.pending_q_reprefill_slot_copies = \
++                self._pending_q_reprefill_slot_copies
++            self._pending_q_reprefill_slot_copies = []
++        # Shadow-attend-D: attach pending D-copy entries so gpu_model_runner
++        # copies main's D blocks into shadow's prefix blocks BEFORE the
++        # shadow's D' prefill forward pass runs.
++        if self._d_attend_pending:
++            # Build (shadow_req_id, main_req_id, pad_blocks) list for entries
++            # whose shadow request is newly scheduled this step. Others stay
++            # pending until their schedule step.
++            scheduled_new = {r.req_id for r in scheduler_output.scheduled_new_reqs}
++            to_dispatch = []
++            for sid in list(self._d_attend_pending.keys()):
++                if sid in scheduled_new:
++                    main_id, pb = self._d_attend_pending.pop(sid)
++                    to_dispatch.append((sid, main_id, pb))
++            if to_dispatch:
++                scheduler_output.pending_d_attend_copies = to_dispatch
+         model_output = self.execute_model_with_error_logging(
+             self.model_executor.execute_model,  # type: ignore
+             scheduler_output)
++        # Level 4: detect D' prefill jobs finishing this step and queue their
++        # block remaps *before* update_from_output() frees D' blocks.
++        if self._d_prime_auto_remap and model_output is not None:
++            self._maybe_auto_remap(model_output)
++        # Q re-prefill: detect finished Q_reprefill jobs, queue slot copies.
++        if self._q_reprefill_map and model_output is not None:
++            self._maybe_finalize_q_reprefill(model_output)
+         engine_core_outputs = self.scheduler.update_from_output(
+             scheduler_output, model_output)  # type: ignore
+ 
+@@ -423,6 +542,235 @@ class EngineCore:
+         self.model_executor.save_tensorized_model(
+             tensorizer_config=tensorizer_config, )
+ 
++    def _load_external_kv(
++            self, doc_ids: list[str]) -> "Optional[Any]":
++        """Load precomputed KV tensors for the given doc IDs from disk.
++
++        Returns an ExternalKVBlocks instance or None if no KV found.
++        target_block_ids is left as a placeholder list; the gpu_model_runner
++        patches it with the actual scheduler-allocated block IDs before writing.
++        """
++        if self._kv_index is None:
++            return None
++
++        import math
++        import torch
++        from vllm.v1.kv_injection import build_external_kv_blocks
++
++        per_doc: list[Optional[torch.Tensor]] = []
++        reference: Optional[torch.Tensor] = None
++        for doc_id in doc_ids:
++            entry = self._kv_index.get(doc_id)
++            if entry is None:
++                per_doc.append(None)
++                continue
++            raw = torch.load(entry["path"], map_location="cpu",
++                             weights_only=False)
++            # .pt files are dicts {"kv_blocks": Tensor, "num_tokens": int, ...}
++            kv = raw["kv_blocks"] if isinstance(raw, dict) else raw
++            per_doc.append(kv)
++            if reference is None:
++                reference = kv
++
++        if reference is None:
++            return None
++
++        num_layers    = reference.shape[0]
++        block_size    = reference.shape[3]
++        num_kv_heads  = reference.shape[4]
++        head_size     = reference.shape[5]
++
++        combined: list[torch.Tensor] = []
++        num_real_tokens = 0
++        for kv, doc_id in zip(per_doc, doc_ids):
++            entry = self._kv_index.get(doc_id)
++            n_toks = entry["num_tokens"] if entry else 0
++            n_blks = math.ceil(n_toks / block_size) if n_toks else 0
++            if kv is not None:
++                combined.append(kv)
++                num_real_tokens += n_toks
++            elif n_blks > 0:
++                combined.append(torch.zeros(
++                    num_layers, 2, n_blks, block_size, num_kv_heads, head_size,
++                    dtype=reference.dtype))
++
++        if not combined:
++            return None
++
++        kv_blocks = torch.cat(combined, dim=2)  # [L, 2, B_total, bs, H, d]
++        total_blocks = kv_blocks.shape[2]
++        # Use block-aligned token count so that the scheduler allocates exactly
++        # total_blocks slots (ceil(num_tokens/bs) == total_blocks).
++        # The prompt must also have total_blocks*block_size PAD tokens.
++        num_tokens_aligned = total_blocks * block_size
++
++        return build_external_kv_blocks(
++            kv_blocks_tensor=kv_blocks,
++            target_block_ids=list(range(total_blocks)),  # placeholder; patched in _update_states
++            num_tokens=num_tokens_aligned,
++        )
++
++    def _maybe_auto_remap(self, model_output) -> None:
++        """Queue GPU→GPU block remap for D' prefill jobs finishing this step.
++
++        Called between execute_model() and update_from_output() so D' blocks
++        are still allocated (GPU data valid) but not yet freed.  The queued
++        remap is processed in the *next* execute_model() call; by then the
++        allocator may have recycled the block IDs, but the GPU memory at those
++        addresses is only overwritten during the forward pass — which happens
++        after _update_states() runs the copy — so the data is safe.
++        """
++        req_id_to_index = getattr(model_output, 'req_id_to_index', None)
++        sampled = getattr(model_output, 'sampled_token_ids', None)
++        if not req_id_to_index:
++            return
++        for d_prime_id, (main_req_id, pad_blocks) in list(
++                self._d_prime_auto_remap.items()):
++            req = self.scheduler.requests.get(d_prime_id)
++            if req is None:
++                self._d_prime_auto_remap.pop(d_prime_id)
++                continue
++            idx = req_id_to_index.get(d_prime_id)
++            if idx is None:
++                continue  # D' not scheduled this step
++            new_tokens = sampled[idx] if sampled else []
++            max_tok = (req.sampling_params.max_tokens
++                       if req.sampling_params else None)
++            projected = req.num_output_tokens + len(new_tokens)
++            if max_tok is not None and projected < max_tok:
++                continue  # D' still generating
++            # D' finishes this step: capture src_block_ids before blocks freed.
++            all_block_ids = self.scheduler.kv_cache_manager.get_block_ids(
++                d_prime_id)
++            src_block_ids = list(all_block_ids[0])[pad_blocks:]
++            self._pending_block_remaps.append((main_req_id, src_block_ids))
++            self._d_prime_auto_remap.pop(d_prime_id)
++            logger.info(
++                "[KV remap] Auto-remap: D' %s → main %s (%d blocks, "
++                "%d pad blocks skipped)",
++                d_prime_id, main_req_id, len(src_block_ids), pad_blocks)
++
++    def _maybe_finalize_q_reprefill(self, model_output) -> None:
++        """Queue token-level KV slot copies for Q_reprefill jobs finishing this step.
++
++        Called between execute_model() and update_from_output() — same timing as
++        _maybe_auto_remap().  When a Q_reprefill request produces its single output
++        token, we capture its block IDs (before blocks are freed) and compute the
++        physical slot IDs for Q tokens in both Q_reprefill and main request.  The
++        slot copy is deferred to the next step's _update_states() call, so it runs
++        before the next forward pass (GPU data is still valid at those slots).
++        """
++        req_id_to_index = getattr(model_output, 'req_id_to_index', None)
++        sampled = getattr(model_output, 'sampled_token_ids', None)
++        if not req_id_to_index:
++            return
++        block_size = self.scheduler.block_size
++        for qr_id, info in list(self._q_reprefill_map.items()):
++            req = self.scheduler.requests.get(qr_id)
++            if req is None:
++                self._q_reprefill_map.pop(qr_id)
++                continue
++            idx = req_id_to_index.get(qr_id)
++            if idx is None:
++                continue  # Q_reprefill not scheduled this step
++            new_tokens = sampled[idx] if sampled else []
++            projected = req.num_output_tokens + len(new_tokens)
++            if projected < 1:
++                continue  # Q_reprefill hasn't produced its output token yet
++
++            # Q_reprefill finishes this step — capture block IDs before freed.
++            main_req_id     = info["main_req_id"]
++            q_start_tok     = info["q_start_tok"]
++            main_q_start    = info["main_q_start_pos"]
++            q_len           = info["q_len"]
++
++            qr_blocks_all = self.scheduler.kv_cache_manager.get_block_ids(qr_id)
++            main_blocks_all = self.scheduler.kv_cache_manager.get_block_ids(main_req_id)
++            if not qr_blocks_all or not main_blocks_all:
++                logger.warning(
++                    "[Q re-prefill] block IDs not available for qr=%s or main=%s",
++                    qr_id, main_req_id)
++                self._q_reprefill_map.pop(qr_id)
++                continue
++            qr_blk_ids   = list(qr_blocks_all[0])
++            main_blk_ids = list(main_blocks_all[0])
++
++            # Compute slot IDs for each Q token.
++            src_slots: list[int] = []
++            dst_slots: list[int] = []
++            for i in range(q_len):
++                # Source: Q_reprefill
++                p_src = q_start_tok + i
++                b_src = p_src // block_size
++                if b_src < len(qr_blk_ids):
++                    src_slots.append(qr_blk_ids[b_src] * block_size
++                                     + p_src % block_size)
++                # Destination: main request
++                p_dst = main_q_start + i
++                b_dst = p_dst // block_size
++                if b_dst < len(main_blk_ids):
++                    dst_slots.append(main_blk_ids[b_dst] * block_size
++                                     + p_dst % block_size)
++
++            if len(src_slots) == len(dst_slots) == q_len:
++                self._pending_q_reprefill_slot_copies.append(
++                    (src_slots, dst_slots))
++                logger.info(
++                    "[Q re-prefill] Queued %d slot copies: qr=%s → main=%s",
++                    q_len, qr_id, main_req_id)
++            else:
++                logger.warning(
++                    "[Q re-prefill] Slot count mismatch: src=%d dst=%d q_len=%d "
++                    "for qr=%s → main=%s",
++                    len(src_slots), len(dst_slots), q_len, qr_id, main_req_id)
++
++            self._q_reprefill_map.pop(qr_id)
++
++    def remap_blocks_for_request(self, main_req_id: str,
++                                  d_prime_req_id: str) -> None:
++        """Queue a GPU→GPU block remap after online D' prefill completes.
++
++        Looks up D' request's allocated block IDs from the scheduler, then
++        queues a (main_req_id, src_block_ids) entry.  On the next step() the
++        worker will copy those blocks into main_req's pre-reserved PAD slots.
++
++        Called via the REMAP_BLOCKS ZMQ message from the user-side pipeline
++        after D' prefill job returns its first token.
++        """
++        req = self.scheduler.requests.get(d_prime_req_id)
++        if req is None:
++            logger.warning(
++                "[KV remap] d_prime req %s not found in scheduler "
++                "(already finished?)", d_prime_req_id)
++            return
++        all_block_ids = self.scheduler.kv_cache_manager.get_block_ids(
++            d_prime_req_id)
++        src_block_ids = list(all_block_ids[0])
++        self._pending_block_remaps.append((main_req_id, src_block_ids))
++        logger.info(
++            "[KV remap] Queued block remap: d_prime=%s → main=%s (%d blocks)",
++            d_prime_req_id, main_req_id, len(src_block_ids))
++
++    def inject_kv_for_request(self, request_id: str,
++                               doc_ids: list[str]) -> None:
++        """Queue a mid-decode KV injection for an already-running request.
++
++        Called either directly (InprocClient) or via the INJECT_KV ZMQ message
++        (SyncMPClient / AsyncMPClient).  The injection is consumed on the next
++        call to step() and forwarded to the worker via
++        SchedulerOutput.mid_decode_kv_injections.
++        """
++        ext = self._load_external_kv(doc_ids)
++        if ext is None:
++            logger.warning(
++                "[KV inject] inject_kv_for_request: could not load KV "
++                "for req %s docs %s", request_id, doc_ids)
++            return
++        self._pending_mid_injections[request_id] = ext
++        logger.info(
++            "[KV inject] Queued mid-decode injection for req %s (%d docs, "
++            "%d blocks)", request_id, len(doc_ids), ext.kv_blocks.shape[2])
++
+     def preprocess_add_request(
+             self, request: EngineCoreRequest) -> tuple[Request, int]:
+         """Preprocess the request.
+@@ -447,6 +795,48 @@ class EngineCore:
+             # grammar compilation is async. Scheduler always checks grammar
+             # compilation status before scheduling request.
+             self.structured_output_manager.grammar_init(req)
++
++        # Dynamic KV injection (Level 1 + Level 2).
++        # If the request carries doc IDs, load the precomputed KV from disk
++        # and attach it to the request.  Also set num_computed_tokens so the
++        # scheduler skips prefilling those token positions (Level 2: the
++        # prompt must have that many PAD tokens at positions 0..N-1).
++        extra = (request.sampling_params.extra_args
++                 if request.sampling_params else None)
++
++        # Level 4: D' prefill-only job.
++        # Prompt is [PAD × pad_blocks*block_size][D'_text].
++        # num_computed_tokens skips the PAD prefix so D' K vectors get
++        # RoPE(pad_blocks*block_size .. pad_blocks*block_size + |D'| - 1).
++        # NOTE: _d_prime_auto_remap is populated in add_request() (main
++        # thread) rather than here (socket thread) to avoid a race where
++        # _maybe_auto_remap sees the entry before the request is in the
++        # scheduler.
++        if extra and "_kv_target_req_id" in extra:
++            pad_blocks  = int(extra.get("_d_prime_pad_blocks", 0))
++            block_size  = self.scheduler.block_size
++            req.num_computed_tokens = pad_blocks * block_size
++            logger.info(
++                "[KV remap] D' prefill job %s: target=%s, pad_blocks=%d, "
++                "num_computed_tokens=%d",
++                req.request_id, str(extra["_kv_target_req_id"]),
++                pad_blocks, req.num_computed_tokens)
++
++        if extra and "_kv_doc_ids" in extra:
++            doc_ids = extra["_kv_doc_ids"]
++            ext = self._load_external_kv(doc_ids)
++            if ext is not None:
++                req.external_kv_blocks = ext
++                req.num_precomputed_tokens = ext.num_tokens
++                # Level 2: tell the scheduler these positions are already in
++                # the KV cache so it skips their prefill.
++                req.num_computed_tokens = ext.num_tokens
++                logger.info(
++                    "[KV inject] req %s: loaded KV for %d docs, "
++                    "num_precomputed_tokens=%d, num_computed_tokens=%d",
++                    req.request_id, len(doc_ids), ext.num_tokens,
++                    req.num_computed_tokens)
++
+         return req, request.current_wave
+ 
+ 
+@@ -782,6 +1172,12 @@ class EngineCoreProc(EngineCore):
+                                           f" failed: {str(e)}")
+             self.output_queue.put_nowait(
+                 (client_idx, EngineCoreOutputs(utility_output=output)))
++        elif request_type == EngineCoreRequestType.INJECT_KV:
++            request_id, doc_ids = request
++            self.inject_kv_for_request(request_id, doc_ids)
++        elif request_type == EngineCoreRequestType.REMAP_BLOCKS:
++            main_req_id, d_prime_req_id = request
++            self.remap_blocks_for_request(main_req_id, d_prime_req_id)
+         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
+             raise RuntimeError("Executor failed.")
+         else:
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index a84b0e5..dadcc57 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -259,6 +259,11 @@ class InprocClient(EngineCoreClient):
+         if len(request_ids) > 0:
+             self.engine_core.abort_requests(request_ids)
+ 
++    def inject_kv_for_request(self, request_id: str,
++                               doc_ids: list[str]) -> None:
++        """Mid-decode KV injection: inject doc KVs into a running request."""
++        self.engine_core.inject_kv_for_request(request_id, doc_ids)
++
+     def shutdown(self) -> None:
+         self.engine_core.shutdown()
+ 
+@@ -708,6 +713,18 @@ class SyncMPClient(MPClient):
+         if request_ids and not self.resources.engine_dead:
+             self._send_input(EngineCoreRequestType.ABORT, request_ids)
+ 
++    def inject_kv_for_request(self, request_id: str,
++                               doc_ids: list[str]) -> None:
++        """Fire-and-forget: queue a mid-decode KV injection for request_id."""
++        self._send_input(EngineCoreRequestType.INJECT_KV,
++                         (request_id, doc_ids))
++
++    def remap_blocks_for_request(self, main_req_id: str,
++                                  d_prime_req_id: str) -> None:
++        """Fire-and-forget: GPU→GPU block remap after online D' prefill."""
++        self._send_input(EngineCoreRequestType.REMAP_BLOCKS,
++                         (main_req_id, d_prime_req_id))
++
+     def profile(self, is_start: bool = True) -> None:
+         self.call_utility("profile", is_start)
+ 
+@@ -909,6 +926,18 @@ class AsyncMPClient(MPClient):
+         if request_ids and not self.resources.engine_dead:
+             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
+ 
++    async def inject_kv_for_request_async(self, request_id: str,
++                                           doc_ids: list[str]) -> None:
++        """Fire-and-forget async: queue a mid-decode KV injection."""
++        await self._send_input(EngineCoreRequestType.INJECT_KV,
++                               (request_id, doc_ids))
++
++    async def remap_blocks_for_request_async(self, main_req_id: str,
++                                              d_prime_req_id: str) -> None:
++        """Fire-and-forget async: GPU→GPU block remap after online D' prefill."""
++        await self._send_input(EngineCoreRequestType.REMAP_BLOCKS,
++                               (main_req_id, d_prime_req_id))
++
+     async def profile_async(self, is_start: bool = True) -> None:
+         await self.call_utility_async("profile", is_start)
+ 
+diff --git a/vllm/v1/kv_injection.py b/vllm/v1/kv_injection.py
+new file mode 100644
+index 0000000..9ca7f69
+--- /dev/null
++++ b/vllm/v1/kv_injection.py
+@@ -0,0 +1,231 @@
++# SPDX-License-Identifier: Apache-2.0
++# Dynamic KV Injection — custom addition for RAG research
++"""
++KV Injection Support
++====================
++This module provides data structures and the core utility that writes
++externally precomputed KV tensors into vLLM's paged KV cache.
++
++Design
++------
++The caller (gpu_model_runner) holds a reference to the live KV cache
++tensors (self.kv_caches).  The layout of each tensor is:
++
++    kv_caches[i]  -- i-th attention layer
++    shape: [2, num_blocks, block_size, num_kv_heads, head_size]
++    dim 0: 0 = K, 1 = V
++
++ExternalKVBlocks is attached to a Request via
++    request.external_kv_blocks: Optional["ExternalKVBlocks"]
++
++When gpu_model_runner._update_states() processes a NEW request that
++carries external_kv_blocks, it calls write_kv_to_cache() which:
++    1. Iterates over each (layer, block_idx) in the precomputed tensor.
++    2. Writes K and V slices into the target block IDs that were
++       pre-allocated by the scheduler.
++    3. Marks the ExternalKVBlocks as consumed so the write happens
++       exactly once.
++
++Position embeddings
++-------------------
++Precomputed KV tensors must be generated at the SAME token positions
++that the prompt will use.  The safest strategy:
++
++    * Documents are always placed at the beginning of the prompt.
++    * precompute_kv.py encodes documents starting at position 0.
++    * The live prompt is constructed with the same document order and
++      uses the same position range [0 .. sum(doc_lengths) - 1].
++    * This guarantees RoPE consistency between offline and online KV.
++
++Block ID assignment
++-------------------
++The scheduler allocates N = num_doc_blocks *free* blocks for the request
++BEFORE the first decode step (via the existing allocate_slots path).
++Those block IDs are stored in request.block_ids (prepended).  We only
++need to write the actual tensor data into those slots here.
++"""
++
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING, Optional
++
++import torch
++
++if TYPE_CHECKING:
++    pass
++
++
++@dataclass
++class ExternalKVBlocks:
++    """
++    Precomputed KV tensor payload carried by a Request.
++
++    Attributes
++    ----------
++    kv_blocks : Tensor
++        Shape [num_layers, 2, num_blocks, block_size, num_kv_heads, head_size].
++        Produced by precompute_kv.py; must already be on the same device as
++        the model (or this class will move it on first access).
++    target_block_ids : list[int]
++        The consecutive paged-attention block IDs that were pre-allocated
++        by the scheduler to receive this KV data.  Length == num_blocks.
++    num_tokens : int
++        Number of real tokens in the last block (the rest are padding).
++    consumed : bool
++        Set to True after write_kv_to_cache() runs so the write is idempotent.
++    """
++
++    kv_blocks: torch.Tensor          # [L, 2, B, block_size, H, d]
++    target_block_ids: list[int]       # len == num_blocks (dim 2 of kv_blocks)
++    num_tokens: int                   # real tokens in the document
++    consumed: bool = field(default=False, init=False)
++
++    def to(self, device: torch.device) -> "ExternalKVBlocks":
++        """Move kv_blocks to device in-place and return self."""
++        if self.kv_blocks.device != device:
++            self.kv_blocks = self.kv_blocks.to(device)
++        return self
++
++
++def write_kv_to_cache(
++    external: ExternalKVBlocks,
++    kv_caches: list[torch.Tensor],
++) -> None:
++    """
++    Write precomputed KV tensors into vLLM's paged KV cache.
++
++    Parameters
++    ----------
++    external : ExternalKVBlocks
++        The payload to write.  Must have .target_block_ids set to the
++        block IDs allocated by the scheduler.
++    kv_caches : list[Tensor]
++        self.kv_caches from GPUModelRunnerV1.
++        kv_caches[layer_i] shape: [2, total_blocks, block_size, num_kv_heads, head_size]
++
++    After this call external.consumed is set to True.
++    """
++    if external.consumed:
++        return
++
++    num_layers = external.kv_blocks.shape[0]
++    target_ids = external.target_block_ids
++    num_blocks = len(target_ids)
++
++    assert num_layers == len(kv_caches), (
++        f"Layer count mismatch: external has {num_layers} layers "
++        f"but kv_caches has {len(kv_caches)}"
++    )
++    assert external.kv_blocks.shape[2] == num_blocks, (
++        f"Block count mismatch: kv_blocks dim2={external.kv_blocks.shape[2]} "
++        f"but target_block_ids has {num_blocks} entries"
++    )
++
++    # Move to the same device as the KV cache if needed.
++    kv_device = kv_caches[0].device
++    if external.kv_blocks.device != kv_device:
++        external.kv_blocks = external.kv_blocks.to(kv_device)
++
++    for layer_idx in range(num_layers):
++        cache = kv_caches[layer_idx]
++        # cache shape: [2, total_num_blocks, block_size, num_kv_heads, head_size]
++        for blk_pos, blk_id in enumerate(target_ids):
++            # external.kv_blocks[layer_idx, :, blk_pos, :, :, :]
++            # shape: [2, block_size, num_kv_heads, head_size]
++            cache[:, blk_id, :, :, :] = external.kv_blocks[layer_idx, :, blk_pos, :, :, :]
++
++    external.consumed = True
++
++
++def copy_kv_blocks_in_cache(
++    src_block_ids: list[int],
++    dst_block_ids: list[int],
++    kv_caches: list[torch.Tensor],
++) -> None:
++    """GPU→GPU block copy within the paged KV cache.
++
++    Copies KV data from src_block_ids into dst_block_ids for every layer.
++    Both lists must be the same length; at most min(len(src), len(dst)) blocks
++    are copied if they differ.  All operations stay on the GPU (no CPU round-trip).
++
++    Used by Level 4 online KV computation: after D' prefill completes inside
++    the same vLLM engine, its blocks are remapped into the main request's
++    pre-reserved PAD slots via this call.
++    """
++    n = min(len(src_block_ids), len(dst_block_ids))
++    if n == 0:
++        return
++    # Minimal binary layer gate: skip D' copy for layers < SKIPPAD_LAYER_INJECT_START
++    # (gated layers keep their pre-existing PAD fill, e.g. D-mean).
++    import os
++    _layer_start = int(os.environ.get("SKIPPAD_LAYER_INJECT_START", "0"))
++    for li, cache in enumerate(kv_caches):
++        if li < _layer_start:
++            continue
++        # cache shape: [2, total_blocks, block_size, num_kv_heads, head_size]
++        src = torch.tensor(src_block_ids[:n], device=cache.device)
++        dst = torch.tensor(dst_block_ids[:n], device=cache.device)
++        cache[:, dst, :, :, :] = cache[:, src, :, :, :]
++
++
++def copy_kv_slots_in_cache(
++    src_slot_ids: list[int],
++    dst_slot_ids: list[int],
++    kv_caches: list[torch.Tensor],
++) -> None:
++    """Token-granularity KV copy within the paged KV cache.
++
++    Used by Q re-prefill: after Q_reprefill computes Q's KV with [D + D' + Q]
++    context, copies Q's slot KVs into the main request's Q token positions.
++
++    Unlike copy_kv_blocks_in_cache (block granularity), this operates at
++    individual token (slot) level so Q start doesn't need to be block-aligned.
++
++    Parameters
++    ----------
++    src_slot_ids : list[int]
++        Physical slot IDs (block_id * block_size + offset) for each Q token
++        in the Q_reprefill request.
++    dst_slot_ids : list[int]
++        Physical slot IDs for the corresponding Q token positions in the
++        main (SkipPAD) request.
++    kv_caches : list[Tensor]
++        vLLM's KV cache tensors, each of shape
++        [2, total_num_blocks, block_size, num_kv_heads, head_size].
++    """
++    if not src_slot_ids or not dst_slot_ids:
++        return
++    n = min(len(src_slot_ids), len(dst_slot_ids))
++    for cache in kv_caches:
++        bs = cache.shape[2]  # block_size is dim 2
++        src = torch.tensor(src_slot_ids[:n], dtype=torch.long,
++                           device=cache.device)
++        dst = torch.tensor(dst_slot_ids[:n], dtype=torch.long,
++                           device=cache.device)
++        # Advanced indexing: cache[kv, block_id, offset, head, dim]
++        # src//bs and src%bs are 1-D tensors of length n; PyTorch pairs them
++        # element-wise → selects n (block_id, offset) pairs simultaneously.
++        cache[:, dst // bs, dst % bs, :, :] = cache[:, src // bs, src % bs, :, :]
++
++
++def build_external_kv_blocks(
++    kv_blocks_tensor: torch.Tensor,
++    target_block_ids: list[int],
++    num_tokens: int,
++) -> ExternalKVBlocks:
++    """
++    Convenience constructor for tests and pipeline code.
++
++    Parameters
++    ----------
++    kv_blocks_tensor : Tensor
++        [num_layers, 2, num_blocks, block_size, num_kv_heads, head_size]
++    target_block_ids : list[int]
++        Pre-allocated block IDs in vLLM's KV cache.
++    num_tokens : int
++        Real tokens encoded in this KV (may be < num_blocks * block_size).
++    """
++    return ExternalKVBlocks(
++        kv_blocks=kv_blocks_tensor,
++        target_block_ids=target_block_ids,
++        num_tokens=num_tokens,
++    )
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index ff10fa0..ccf9bcc 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -21,6 +21,7 @@ from vllm.v1.utils import ConstantList
+ if TYPE_CHECKING:
+     from vllm.lora.request import LoRARequest
+     from vllm.v1.core.kv_cache_utils import BlockHash
++    from vllm.v1.kv_injection import ExternalKVBlocks
+ 
+ 
+ class Request:
+@@ -64,6 +65,12 @@ class Request:
+         # P/D: Connector-specific KV transfer parameters.
+         self.kv_transfer_params: Optional[dict[str, Any]] = None
+ 
++        # Dynamic KV injection: precomputed document KV tensors to be written
++        # into the KV cache before the first decode step of this request.
++        # Set by the RAG pipeline before submitting the request; consumed
++        # exactly once by gpu_model_runner._update_states().
++        self.external_kv_blocks: Optional["ExternalKVBlocks"] = None
++
+         if pooling_params is not None:
+             # Pooling models.
+             self.max_tokens = 1
+@@ -93,6 +100,10 @@ class Request:
+         self.num_output_placeholders = 0  # Used in async scheduling.
+         self.spec_token_ids: list[int] = []
+         self.num_computed_tokens = 0
++        # Level 2 skip-prefill: number of D' tokens already injected into KV
++        # cache via ExternalKVBlocks.  Set by preprocess_add_request() so the
++        # scheduler skips prefilling those positions.
++        self.num_precomputed_tokens: int = 0
+         self.cache_salt: Optional[str] = cache_salt
+ 
+         # Multi-modal related
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index a438c77..21acee3 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -3,13 +3,104 @@
+ 
+ import gc
+ import itertools
++import os
+ import time
++
++_SKIPPAD_DEBUG = bool(os.environ.get("SKIPPAD_DEBUG"))
++_SKIPPAD_NO_GAP = bool(os.environ.get("SKIPPAD_NO_GAP"))
++_SKIPPAD_NO_REARRANGE = bool(os.environ.get("SKIPPAD_NO_REARRANGE"))
++# Gradual unmask: after D' injection, reveal D' blocks N-at-a-time
++# instead of all at once. 0 = instant (current behavior).
++_SKIPPAD_GRADUAL_UNMASK = int(os.environ.get("SKIPPAD_GRADUAL_UNMASK", 0))
++# Synchronized gradual QR: number of QR stages during gradual unmask.
++# 0 = no QR during unmask (deferred to end). N>0 = QR at N evenly-spaced
++# reveal milestones (e.g. 4 = QR at 25%/50%/75%/100%).
++# -1 = QR every unmask step (full sync, expensive but cleanest test).
++_SKIPPAD_GRADUAL_QR_STAGES = int(os.environ.get("SKIPPAD_GRADUAL_QR_STAGES", 0))
++# KV blend alpha: after D' injection, blend D' KV with mean(D KV).
++# 1.0 = pure D' (default), 0.0 = pure D mean. E.g. 0.7 = 70% D' + 30% D.
++_SKIPPAD_KV_BLEND_ALPHA = float(os.environ.get("SKIPPAD_KV_BLEND_ALPHA", 1.0))
++# QR KV blend: also blend Q KV after re-prefill with original Q KV.
++# Separate from D' blend. Default off (shown to hurt in experiments).
++_SKIPPAD_QR_KV_BLEND = bool(os.environ.get("SKIPPAD_QR_KV_BLEND"))
++# D' KV normalization: normalize D' KV to match D KV statistics (mean/std)
++# before injection. Preserves D' information structure while aligning scale.
++_SKIPPAD_KV_NORMALIZE = bool(os.environ.get("SKIPPAD_KV_NORMALIZE"))
++# D' KV subspace projection: project D' KV onto D's principal subspace (PCA).
++# Value = variance explained threshold (0.0-1.0). E.g. 0.9 = keep components
++# explaining 90% of D's variance. 0 = disabled.
++_SKIPPAD_KV_PROJECT = float(os.environ.get("SKIPPAD_KV_PROJECT", 0))
++# Extended QR: re-prefill G_pre tokens (pre-injection decode tokens) along
++# with Q, so their KV is recomputed in the D+D' context. Text is unchanged
++# but KV becomes consistent with updated context. Default off.
++_SKIPPAD_QR_EXTEND_GPRE = bool(os.environ.get("SKIPPAD_QR_EXTEND_GPRE"))
++# D' KV blend annealing: after injection, start with low alpha and linearly
++# increase to 1.0 over N decode steps. Lets the model gradually absorb D'.
++# ANNEAL_START=0 disables (default). E.g. START=0.3, STEPS=20 → alpha goes
++# 0.3→1.0 over 20 steps. Combines with NORMALIZE (anneal the normalized KV).
++_SKIPPAD_KV_ANNEAL_START = float(os.environ.get("SKIPPAD_KV_ANNEAL_START", 0))
++_SKIPPAD_KV_ANNEAL_STEPS = int(os.environ.get("SKIPPAD_KV_ANNEAL_STEPS", 20))
++# QR-pre-anneal: defer the initial anneal blend (cache modification to α=0.9)
++# until AFTER Q reprefill runs. So QR sees unblended D' KV (α=1.0), and only
++# subsequent main decode tokens see the gradually-blended D' KV.
++_SKIPPAD_QR_PRE_ANNEAL = bool(int(os.environ.get("SKIPPAD_QR_PRE_ANNEAL", "0")))
++# Normalize-to-original annealing: start from normalized D' KV, gradually
++# transition to original D' KV. Unlike D-mean annealing, both endpoints
++# preserve D' information, so schedule sensitivity should be lower.
++_SKIPPAD_KV_ANNEAL_NORM = bool(os.environ.get("SKIPPAD_KV_ANNEAL_NORM"))
++# D K-boost: scale D's K values up at injection to make D more dominant
++# in attention, then anneal back to 1.0. Only scales K (not V) so output
++# values are correct, only attention weights shift. E.g. D_BOOST=1.5 means
++# D's K is 1.5x at injection, linearly decreasing to 1.0 over ANNEAL_STEPS.
++_SKIPPAD_KV_D_BOOST = float(os.environ.get("SKIPPAD_KV_D_BOOST", 0))
++# D K-fade: weaken D's K over ANNEAL_STEPS while D' strengthens. Crossfade.
++# D_FADE=0.7 means D's K goes from 1.0→0.7 over ANNEAL_STEPS.
++# D_FADE_RECOVER=1 adds a recovery phase: 1.0→fade→1.0 (approach B).
++_SKIPPAD_KV_D_FADE = float(os.environ.get("SKIPPAD_KV_D_FADE", 0))
++_SKIPPAD_KV_D_FADE_RECOVER = bool(os.environ.get("SKIPPAD_KV_D_FADE_RECOVER"))
++# D-tile anneal: blend D' toward tiled KV(D) instead of μ_D. Preserves D's
++# token-level structure in the blend target.
++_SKIPPAD_KV_ANNEAL_DTILE = bool(os.environ.get("SKIPPAD_KV_ANNEAL_DTILE"))
++# Layer-level D' injection control. Instead of injecting D' KV into all 32
++# layers, selectively control which layers see D'.
++# LAYER_INJECT_START=N: only inject D' in layers N..31. Layers 0..N-1 keep
++#   blend target (D mean) permanently. Default 0 = all layers.
++# LAYER_ALPHA_GRADIENT=1: alpha scales linearly with layer depth.
++#   Layer 0 gets alpha=0 (pure blend target), layer 31 gets full alpha.
++_SKIPPAD_LAYER_INJECT_START = int(
++    os.environ.get("SKIPPAD_LAYER_INJECT_START", 0))
++# LAYER_INJECT_END: last layer (exclusive) to inject D'. Default 999 = all.
++# E.g. START=8, END=24 → only inject in layers 8..23 (middle layers).
++_SKIPPAD_LAYER_INJECT_END = int(
++    os.environ.get("SKIPPAD_LAYER_INJECT_END", 999))
++_SKIPPAD_LAYER_ALPHA_GRADIENT = bool(
++    os.environ.get("SKIPPAD_LAYER_ALPHA_GRADIENT"))
++# LAYER_SKIP_ZERO=1: for skipped layers, zero out D' KV instead of using
++# D mean. Makes D' positions nearly invisible in attention (K=0 → low weight).
++_SKIPPAD_LAYER_SKIP_ZERO = bool(
++    os.environ.get("SKIPPAD_LAYER_SKIP_ZERO"))
++# Incremental D' injection: instead of one big block remap, support multiple
++# remaps for the same main request. Each remap writes at a cursor offset and
++# partially unmasks the PAD. QR is deferred until the last injection (signaled
++# by the D' request carrying _kv_d_prime_last_chunk=1).
++_SKIPPAD_INCREMENTAL_INJECT = bool(
++    os.environ.get("SKIPPAD_INCREMENTAL_INJECT"))
++# QR skip-first-N: with incremental injection, skip the first N QRs and
++# only fire on the (N+1)-th and later remaps. For K'=4 dpc=1 with N=3,
++# only the last (4th) remap triggers QR. Isolates "per-chunk QR" vs
++# "incremental injection" effect.
++_SKIPPAD_QR_SKIP_FIRST_N = int(
++    os.environ.get("SKIPPAD_QR_SKIP_FIRST_N", 0))
+ from collections import defaultdict
+ from collections.abc import Iterator
+ from contextlib import contextmanager
+ from copy import deepcopy
+ from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union, cast
+ 
++# Dynamic KV injection support
++from vllm.v1.kv_injection import (copy_kv_blocks_in_cache,
++                                   copy_kv_slots_in_cache, write_kv_to_cache)
++
+ import numpy as np
+ import torch
+ import torch.distributed
+@@ -298,6 +389,70 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         self.requests: dict[str, CachedRequestState] = {}
+         self.comm_stream = torch.cuda.Stream()
+ 
++        # Pipeline-mode KV injection: maps request_id -> list of physical
++        # block_ids reserved for D' (set when the request is first scheduled).
++        # Used to write KV(D') mid-decode when INJECT_KV arrives.
++        self._d_prime_block_ids: dict[str, list[int]] = {}
++
++        # SkipPAD: maps request_id -> (pad_start_tokens, pad_len_tokens).
++        # PAD KV is never computed (scheduler skips PAD). During Q prefill
++        # and decode, seq_lens and block_table are adjusted to exclude PAD
++        # from attention. After D' injection, unmasked (entry removed or
++        # updated to cover only unused PAD portion).
++        self._skip_pad_info: dict[str, tuple[int, int]] = {}
++        # Pre-allocated buffer for block table rearrangement (avoids .clone())
++        self._skip_pad_bt_buf: Optional[torch.Tensor] = None
++        # Shadow block table cache: avoid re-rearranging every decode step.
++        # Block table only changes when a new block is allocated (every
++        # block_size steps). Between allocations we restore from cache O(1).
++        # Keyed by req_id (string). Cleared on D' injection / request finish.
++        self._skip_pad_bt_row_cache: dict[str, torch.Tensor] = {}
++        self._skip_pad_bt_last_nblk: dict[str, int] = {}
++        # Deferred CPU block table restore from previous step's
++        # rearrangement. Applied at the start of the next _prepare_inputs.
++        self._skip_pad_bt_pending_restore: Optional[list[tuple]] = None
++
++        # Gradual unmask: after D' injection, reveal blocks progressively.
++        # Maps req_id → (d_prime_tokens_total, tokens_revealed_so_far).
++        self._gradual_unmask: dict[str, tuple[int, int]] = {}
++        # Deferred Q reprefill: when gradual unmask is active, QR is delayed
++        # until unmask completes. Maps req_id → d_prime_tokens.
++        self._deferred_q_reprefill: dict[str, int] = {}
++
++        # Q inplace reprefill: maps req_id → (q_token_ids, pad_start, pad_len).
++        # pad_start/pad_len are the original full-PAD values (before injection).
++        # Registered from extra_args when main request first arrives.
++        # Triggered after D' injection (block remap or mid-decode) so Q
++        # re-attends to D+D' context at correct RoPE positions.
++        self._main_q_reprefill_info: dict[str, tuple[list[int], int, int]] = {}
++        # Q inplace reprefills queued for the current step. Each entry is
++        # (req_id, q_token_ids, pad_start, pad_len, d_prime_len).
++        # d_prime_len = number of D' tokens actually injected.
++        self._pending_q_inplace: list[tuple[str, list[int], int, int, int]] = []
++
++        # Mask G_pre: after D' injection + Q re-prefill, scale (or zero)
++        # the KV of pre-injection decode tokens (G_pre) so G_post tokens
++        # attend less to stale KV computed without D' context.
++        # alpha=0.0 → hard mask (zero), 0<alpha<1 → soft scale.
++        # Enabled per-request via _kv_gpre_alpha extra_arg (float).
++        self._gpre_alpha: dict[str, float] = {}  # req_id → alpha
++        # Pending G_pre mask ops: (req_id, gpre_phys_start, gpre_count).
++        self._pending_gpre_mask: list[tuple[str, int, int]] = []
++
++        # Incremental injection cursor: tracks how many D' blocks have been
++        # written so far for each main request.  Used when multiple D' requests
++        # target the same main request (one per doc / chunk).
++        self._d_prime_inject_cursor: dict[str, int] = {}
++        # Remap count per main request, for SKIPPAD_QR_SKIP_FIRST_N gating.
++        self._d_prime_remap_count: dict[str, int] = {}
++
++        # D' KV blend annealing state per request.
++        # req_id → { dp_orig: list[Tensor], d_mean: list[Tensor],
++        #            dp_block_ids: list[int], alpha: float,
++        #            alpha_step: float, steps_remaining: int,
++        #            skip_first: bool }
++        self._kv_anneal_state: dict[str, dict] = {}
++
+         # Input Batch
+         # NOTE(Chen): Ideally, we should initialize the input batch inside
+         # `initialize_kv_cache` based on the kv cache config. However, as in
+@@ -536,6 +691,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         # Remove finished requests from the cached states.
+         for req_id in scheduler_output.finished_req_ids:
+             self.requests.pop(req_id, None)
++            self._d_prime_block_ids.pop(req_id, None)
++            self._skip_pad_info.pop(req_id, None)
++            self._skip_pad_bt_row_cache.pop(req_id, None)
++            self._skip_pad_bt_last_nblk.pop(req_id, None)
++            self._gradual_unmask.pop(req_id, None)
++            self._deferred_q_reprefill.pop(req_id, None)
++            self._main_q_reprefill_info.pop(req_id, None)
++            self._gpre_alpha.pop(req_id, None)
++            self._kv_anneal_state.pop(req_id, None)
++            self._d_prime_inject_cursor.pop(req_id, None)
++            self._d_prime_remap_count.pop(req_id, None)
+         # Remove the finished requests from the persistent batch.
+         # NOTE(woosuk): There could be an edge case where finished_req_ids and
+         # scheduled_req_ids overlap. This happens when a request is aborted and
+@@ -602,12 +768,132 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+             )
+             self.requests[req_id] = req_state
+ 
++            # ----------------------------------------------------------------
++            # Dynamic KV injection (Level 1 + Level 2).
++            # Write precomputed KV(D') into the live KV cache before the
++            # forward pass so the attention kernel can see it.
++            #
++            # Level 2 (skip-prefill): num_computed_tokens == num_precomputed so
++            # the scheduler already skipped prefilling D' positions; the KV we
++            # inject here is the only KV those positions will ever have.
++            #
++            # We MUST patch target_block_ids here because the scheduler assigns
++            # real block IDs only at scheduling time (after the ExternalKVBlocks
++            # object is built with placeholder IDs in EngineCore).
++            # ----------------------------------------------------------------
++            ext = getattr(new_req_data, "external_kv_blocks", None)
++            if ext is not None and not ext.consumed and self.kv_caches:
++                # Patch target_block_ids: first N blocks of the request's
++                # block table correspond to the D' positions.
++                num_doc_blocks = ext.kv_blocks.shape[2]
++                # block_ids is tuple[list[int], ...] — one list per KV group.
++                # We only support single-group for now.
++                ext.target_block_ids = list(
++                    new_req_data.block_ids[0][:num_doc_blocks])
++                write_kv_to_cache(ext, self.kv_caches)
++                logger.info(
++                    "[KV inject] Wrote %d blocks for req %s "
++                    "(target_block_ids=%s)",
++                    num_doc_blocks, req_id,
++                    ext.target_block_ids)
++
++            # Pipeline mode: save D' block range for later mid-decode injection.
++            # The user passes _kv_d_prime_start_block and _kv_d_prime_num_blocks
++            # in extra_args so we know which pre-allocated blocks belong to D'.
++            sampling_params = getattr(new_req_data, "sampling_params", None)
++            extra_args = (getattr(sampling_params, "extra_args", None) or {})
++            d_prime_num = int(extra_args.get("_kv_d_prime_num_blocks", 0))
++            d_prime_start = int(extra_args.get("_kv_d_prime_start_block", 0))
++            if d_prime_num > 0:
++                total_blocks = len(new_req_data.block_ids[0])
++                self._d_prime_block_ids[req_id] = list(
++                    new_req_data.block_ids[0][
++                        d_prime_start:d_prime_start + d_prime_num])
++                actual_saved = len(self._d_prime_block_ids[req_id])
++                logger.info(
++                    "[KV inject] Pipeline: saved %d/%d D' block slots "
++                    "for req %s (total_blocks=%d, d_prime_start=%d)",
++                    actual_saved, d_prime_num, req_id,
++                    total_blocks, d_prime_start)
++
++            # SkipPAD: mask PAD from attention during Q prefill and decode.
++            # PAD KV is never computed (scheduler skips it); blocks are
++            # allocated but uninitialized. After D' injection, the entry
++            # is removed (or shrunk to unused PAD) in _update_states().
++            sp_start = int(extra_args.get("_kv_skip_pad_start", -1))
++            sp_len   = int(extra_args.get("_kv_skip_pad_len", 0))
++            if sp_start >= 0:
++                self._skip_pad_info[req_id] = (sp_start, sp_len)
++                logger.info(
++                    "[SkipPAD] req %s: pad_start=%d pad_len=%d",
++                    req_id, sp_start, sp_len)
++
++            # Q inplace reprefill: store Q token IDs so we can re-prefill Q
++            # using main's block table after D' is injected.
++            q_reprefill_ids = extra_args.get("_kv_q_reprefill_ids")
++            if q_reprefill_ids is not None and sp_start >= 0:
++                self._main_q_reprefill_info[req_id] = (
++                    list(q_reprefill_ids), sp_start, sp_len)
++                logger.info(
++                    "[QReprefill] Registered inplace for req %s: "
++                    "pad_start=%d pad_len=%d q_len=%d",
++                    req_id, sp_start, sp_len, len(q_reprefill_ids))
++
++            # Mask G_pre: scale (or zero) G_pre KV after D' injection.
++            _gpre_alpha = extra_args.get("_kv_gpre_alpha")
++            if _gpre_alpha is not None:
++                self._gpre_alpha[req_id] = float(_gpre_alpha)
++                logger.info("[MaskGpre] Enabled for req %s (alpha=%.2f)",
++                            req_id, float(_gpre_alpha))
++
+             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
+             if self.uses_mrope:
+                 self._init_mrope_positions(req_state)
+ 
+             reqs_to_add.append(req_state)
+ 
++        # Shadow-attend-D: copy main's first pad_blocks blocks (D's KV)
++        # into shadow's first pad_blocks blocks so D' prefill attends to
++        # real D, not leftover garbage. One-shot per shadow request.
++        pending_d_attend = getattr(
++            scheduler_output, "pending_d_attend_copies", None)
++        if pending_d_attend and self.kv_caches:
++            import time as _time_da
++            for shadow_req_id, main_req_id, pad_blocks in pending_d_attend:
++                main_state = self.requests.get(main_req_id)
++                shadow_state = self.requests.get(shadow_req_id)
++                if main_state is None or shadow_state is None:
++                    logger.warning(
++                        "[D-attend] skipped copy: main=%s present=%s, "
++                        "shadow=%s present=%s",
++                        main_req_id, main_state is not None,
++                        shadow_req_id, shadow_state is not None)
++                    continue
++                # block_ids is tuple[list[int], ...] — one list per KV group.
++                # We only support the first group (same as rest of the code).
++                src_all = list(main_state.block_ids[0])
++                dst_all = list(shadow_state.block_ids[0])
++                n = min(pad_blocks, len(src_all), len(dst_all))
++                if n <= 0:
++                    logger.warning(
++                        "[D-attend] invalid pad_blocks for shadow %s "
++                        "(pad=%d, src=%d, dst=%d)",
++                        shadow_req_id, pad_blocks,
++                        len(src_all), len(dst_all))
++                    continue
++                src = src_all[:n]
++                dst = dst_all[:n]
++                torch.cuda.synchronize()
++                _t0_da = _time_da.perf_counter()
++                copy_kv_blocks_in_cache(src, dst, self.kv_caches)
++                torch.cuda.synchronize()
++                _elapsed_ms = (_time_da.perf_counter() - _t0_da) * 1000
++                logger.info(
++                    "[D-attend] copied %d blocks main=%s → shadow=%s "
++                    "(%.2f ms, %d layers)",
++                    n, main_req_id, shadow_req_id, _elapsed_ms,
++                    len(self.kv_caches))
++
+         # Update the states of the running/resumed requests.
+         is_last_rank = get_pp_group().is_last_rank
+         req_data = scheduler_output.scheduled_cached_reqs
+@@ -689,6 +975,519 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+                 # NOTE(woosuk): `num_tokens` here may include spec tokens.
+                 self.input_batch.num_tokens[req_index] += num_spec_tokens
+ 
++        # Process mid-decode KV injections for already-running requests
++        # (pipeline mode: D' KV arrives after generation has started).
++        for req_id, ext in scheduler_output.mid_decode_kv_injections.items():
++            if req_id not in self._d_prime_block_ids:
++                logger.warning(
++                    "[KV inject] Mid-decode injection for req %s skipped: "
++                    "no D' block_ids recorded (was _kv_d_prime_num_blocks set?)",
++                    req_id)
++                continue
++            if not self.kv_caches:
++                continue
++            target_block_ids = self._d_prime_block_ids[req_id]
++            num_doc_blocks = ext.kv_blocks.shape[2]
++            reserved = len(target_block_ids)
++            if num_doc_blocks > reserved:
++                logger.warning(
++                    "[KV inject] Truncating D' KV from %d to %d blocks "
++                    "(reservation too small) for req %s",
++                    num_doc_blocks, reserved, req_id)
++                num_doc_blocks = reserved
++                ext.kv_blocks = ext.kv_blocks[:, :, :reserved, ...]
++            ext.target_block_ids = target_block_ids[:num_doc_blocks]
++            write_kv_to_cache(ext, self.kv_caches)
++            logger.info(
++                "[KV inject] Mid-decode: wrote %d blocks for req %s "
++                "(target_block_ids=%s)",
++                num_doc_blocks, req_id, ext.target_block_ids)
++            # Q inplace reprefill: trigger after D' written to KV cache.
++            if req_id in self._main_q_reprefill_info:
++                q_ids, pad_start, pad_len = self._main_q_reprefill_info[req_id]
++                d_prime_len = num_doc_blocks * self.cache_config.block_size
++                self._pending_q_inplace.append(
++                    (req_id, q_ids, pad_start, pad_len, d_prime_len))
++                # Mask G_pre: record pre-injection decode token positions.
++                if req_id in self._gpre_alpha:
++                    _ri = self.input_batch.req_id_to_index.get(req_id)
++                    if _ri is not None:
++                        _nc = self.input_batch.num_computed_tokens_cpu[_ri]
++                        _gpre_start = pad_start + pad_len + len(q_ids)
++                        _gpre_count = _nc - _gpre_start
++                        logger.info(
++                            "[MaskGpre] mid-decode req %s: nc=%d "
++                            "gpre_start=%d gpre_count=%d",
++                            req_id, _nc, _gpre_start, _gpre_count)
++                        if _gpre_count > 0:
++                            self._pending_gpre_mask.append(
++                                (req_id, _gpre_start, _gpre_count))
++
++        # Level 4: GPU→GPU block remap after online D' prefill.
++        for main_req_id, src_block_ids in scheduler_output.pending_block_remaps:
++            if main_req_id not in self._d_prime_block_ids:
++                logger.warning(
++                    "[KV remap] main req %s has no reserved D' slots, skipping",
++                    main_req_id)
++                continue
++            if not self.kv_caches:
++                continue
++            dst_block_ids = self._d_prime_block_ids[main_req_id]
++            # Incremental injection: write at cursor offset.
++            # Each D' shadow request's src blocks include prefix blocks
++            # from previously injected docs (dp_prefix grows). Skip the
++            # prefix by starting src at cursor position.
++            cursor = self._d_prime_inject_cursor.get(main_req_id, 0)
++            src_remaining = len(src_block_ids) - cursor
++            dst_remaining = len(dst_block_ids) - cursor
++            n = min(src_remaining, dst_remaining)
++            if n <= 0:
++                logger.warning(
++                    "[KV remap] No space left in PAD for req %s "
++                    "(cursor=%d, reserved=%d, src=%d)",
++                    main_req_id, cursor, len(dst_block_ids),
++                    len(src_block_ids))
++                continue
++            copy_kv_blocks_in_cache(
++                src_block_ids[cursor:cursor + n],
++                dst_block_ids[cursor:cursor + n],
++                self.kv_caches)
++            self._d_prime_inject_cursor[main_req_id] = cursor + n
++            logger.info(
++                "[KV remap] GPU→GPU: copied %d blocks into main req %s "
++                "(cursor %d→%d, src_offset=%d)",
++                n, main_req_id, cursor, cursor + n, cursor)
++
++            # D' KV post-processing: project / normalize / blend / anneal.
++            # Anneal and its sub-features (D_BOOST, D_FADE, LAYER_*) need
++            # d_idx/dp_idx which are computed inside this block, so include
++            # ANNEAL_START > 0 in the gate. Without this, setting only
++            # ANNEAL_START was dead code (nested inside this `if` with no way
++            # to activate the outer gate).
++            _need_kv_post = (_SKIPPAD_KV_PROJECT > 0
++                             or _SKIPPAD_KV_NORMALIZE
++                             or _SKIPPAD_KV_BLEND_ALPHA < 1.0
++                             or _SKIPPAD_KV_ANNEAL_START > 0)
++            if _need_kv_post and n > 0:
++                _bs = self.cache_config.block_size
++                req_idx = self.input_batch.req_id_to_index.get(
++                    main_req_id)
++                if req_idx is not None and main_req_id in self._skip_pad_info:
++                    _ps = self._skip_pad_info[main_req_id][0]
++                    num_d_blocks = _ps // _bs
++                    bt_row = self.input_batch.block_table[
++                        0].block_table.np[req_idx].tolist()
++                    d_blk_ids = bt_row[:num_d_blocks]
++                    if d_blk_ids:
++                        d_idx = torch.tensor(
++                            d_blk_ids, device=self.device)
++                        dp_idx = torch.tensor(
++                            dst_block_ids[cursor:cursor + n],
++                            device=self.device)
++
++                        # Step 0: Subspace projection (PCA).
++                        if _SKIPPAD_KV_PROJECT > 0:
++                            var_thresh = _SKIPPAD_KV_PROJECT
++                            for li, cache in enumerate(self.kv_caches):
++                                # cache: [2, blocks, block_size, heads, dim]
++                                d_kv = cache[:, d_idx]    # [2, Db, bs, h, d]
++                                dp_kv = cache[:, dp_idx]  # [2, Dp, bs, h, d]
++                                kv2, Db, bs, h, hd = d_kv.shape
++                                # Flatten: [2*h, Db*bs, hd] — per KV-dim per head
++                                d_flat = d_kv.permute(0, 3, 1, 2, 4).reshape(
++                                    kv2 * h, Db * bs, hd).float()
++                                Dp = dp_kv.shape[1]
++                                dp_flat = dp_kv.permute(0, 3, 1, 2, 4).reshape(
++                                    kv2 * h, Dp * bs, hd).float()
++                                # Per (kv_dim, head): PCA project
++                                d_mean = d_flat.mean(dim=1, keepdim=True)
++                                d_c = d_flat - d_mean  # centered
++                                # SVD on centered D
++                                U, S, Vh = torch.linalg.svd(
++                                    d_c, full_matrices=False)
++                                # Variance explained
++                                var = S ** 2
++                                cum_var = var.cumsum(dim=-1)
++                                total_var = cum_var[:, -1:]
++                                ratio = cum_var / total_var.clamp(min=1e-8)
++                                # k per (kv_dim, head): first index where
++                                # cumulative variance >= threshold
++                                above = (ratio >= var_thresh)
++                                # argmax on bool gives first True
++                                k_per = above.float().argmax(dim=-1) + 1
++                                # Project D' into D's subspace
++                                dp_c = dp_flat - d_mean
++                                for gi in range(kv2 * h):
++                                    k = int(k_per[gi].item())
++                                    V_k = Vh[gi, :k]  # [k, hd]
++                                    # Project: dp_proj = dp_c @ V_k.T @ V_k
++                                    dp_flat[gi] = (
++                                        dp_c[gi] @ V_k.T @ V_k + d_mean[gi])
++                                # Reshape back
++                                dp_proj = dp_flat.reshape(
++                                    kv2, h, Dp, bs, hd).permute(
++                                    0, 2, 3, 1, 4)  # [2, Dp, bs, h, hd]
++                                cache[:, dp_idx] = dp_proj.to(cache.dtype)
++                                if li == 0:
++                                    avg_k = k_per.float().mean().item()
++                                    max_k = int(k_per.max().item())
++                            logger.info(
++                                "[KV project] req %s: projected %d D' blocks "
++                                "onto D subspace (var=%.0f%%, avg_k=%.1f/%d)",
++                                main_req_id, n, var_thresh * 100,
++                                avg_k, hd)
++
++                        # Step 1: Normalize D' KV to match D statistics.
++                        if _SKIPPAD_KV_NORMALIZE:
++                            eps = 1e-6
++                            for cache in self.kv_caches:
++                                # cache: [2, blocks, block_size, heads, dim]
++                                d_kv = cache[:, d_idx]    # [2, D_blk, bs, h, d]
++                                dp_kv = cache[:, dp_idx]  # [2, D'_blk, bs, h, d]
++                                # Compute stats over (blocks, block_size) dims
++                                d_mean = d_kv.mean(dim=(1, 2), keepdim=True)
++                                d_std = d_kv.std(dim=(1, 2), keepdim=True) + eps
++                                dp_mean = dp_kv.mean(dim=(1, 2), keepdim=True)
++                                dp_std = dp_kv.std(dim=(1, 2), keepdim=True) + eps
++                                cache[:, dp_idx] = (
++                                    (dp_kv - dp_mean) / dp_std * d_std + d_mean)
++                            logger.info(
++                                "[KV normalize] req %s: normalized %d D' "
++                                "blocks to match %d D blocks stats",
++                                main_req_id, n, num_d_blocks)
++
++                        # Step 2: Blend D' KV with mean(D KV).
++                        if _SKIPPAD_KV_BLEND_ALPHA < 1.0:
++                            alpha = _SKIPPAD_KV_BLEND_ALPHA
++                            for cache in self.kv_caches:
++                                d_mean = cache[:, d_idx].mean(
++                                    dim=1, keepdim=True)
++                                cache[:, dp_idx] = (
++                                    alpha * cache[:, dp_idx]
++                                    + (1 - alpha) * d_mean)
++                            logger.info(
++                                "[KV blend] req %s: blended %d D' blocks "
++                                "with mean of %d D blocks (alpha=%.2f)",
++                                main_req_id, n, num_d_blocks,
++                                _SKIPPAD_KV_BLEND_ALPHA)
++
++                        # Step 3: Blend annealing setup.
++                        # Save post-processed D' KV and blend target, apply
++                        # initial low alpha. Each decode step, alpha → 1.
++                        if _SKIPPAD_KV_ANNEAL_START > 0:
++                            a0 = _SKIPPAD_KV_ANNEAL_START
++                            dp_orig_layers = []
++                            blend_target_layers = []
++                            num_layers = len(self.kv_caches)
++                            for li, cache in enumerate(self.kv_caches):
++                                dp_orig_layers.append(
++                                    cache[:, dp_idx].clone())
++                                if _SKIPPAD_KV_ANNEAL_NORM:
++                                    # Normalize→original: blend target is
++                                    # normalized D' (stats aligned to D).
++                                    eps = 1e-6
++                                    d_kv = cache[:, d_idx]
++                                    dp_kv = cache[:, dp_idx]
++                                    d_m = d_kv.mean(
++                                        dim=(1, 2), keepdim=True)
++                                    d_s = d_kv.std(
++                                        dim=(1, 2), keepdim=True) + eps
++                                    dp_m = dp_kv.mean(
++                                        dim=(1, 2), keepdim=True)
++                                    dp_s = dp_kv.std(
++                                        dim=(1, 2), keepdim=True) + eps
++                                    blend_target_layers.append(
++                                        ((dp_kv - dp_m) / dp_s
++                                         * d_s + d_m).clone())
++                                elif _SKIPPAD_KV_ANNEAL_DTILE:
++                                    # D-tile: tile KV(D) to match D' count.
++                                    d_kv = cache[:, d_idx]  # [2,Nd,bs,h,d]
++                                    nd = d_kv.shape[1]
++                                    reps = (n + nd - 1) // nd
++                                    tiled = d_kv.repeat(
++                                        1, reps, 1, 1, 1)[:, :n]
++                                    blend_target_layers.append(
++                                        tiled.clone())
++                                else:
++                                    # D-mean annealing (original mode).
++                                    blend_target_layers.append(
++                                        cache[:, d_idx].mean(
++                                            dim=1, keepdim=True).clone())
++                                # Per-layer initial alpha.
++                                in_range = (
++                                    _SKIPPAD_LAYER_INJECT_START <= li
++                                    < _SKIPPAD_LAYER_INJECT_END)
++                                if not in_range:
++                                    la = 0.0
++                                elif _SKIPPAD_LAYER_ALPHA_GRADIENT:
++                                    la = a0 * (li / (num_layers - 1))
++                                else:
++                                    la = a0
++                                # QR-pre-anneal: defer cache blend to post-QR.
++                                if _SKIPPAD_QR_PRE_ANNEAL:
++                                    pass  # cache stays at dp_orig until _anneal_dprime_kv applies pending blend
++                                elif not in_range and _SKIPPAD_LAYER_SKIP_ZERO:
++                                    cache[:, dp_idx] = 0.0
++                                else:
++                                    cache[:, dp_idx] = (
++                                        la * cache[:, dp_idx]
++                                        + (1 - la)
++                                        * blend_target_layers[-1])
++                            anneal_state = {
++                                "dp_orig": dp_orig_layers,
++                                "blend_target": blend_target_layers,
++                                "dp_block_ids": list(
++                                    dst_block_ids[cursor:cursor + n]),
++                                "alpha": a0,
++                                "alpha_step": (
++                                    (1.0 - a0) / _SKIPPAD_KV_ANNEAL_STEPS),
++                                "steps_remaining": _SKIPPAD_KV_ANNEAL_STEPS,
++                                "skip_first": True,
++                                "pending_init_blend": _SKIPPAD_QR_PRE_ANNEAL,
++                            }
++                            # D K-boost: scale D's K up at injection.
++                            if _SKIPPAD_KV_D_BOOST > 0:
++                                b0 = _SKIPPAD_KV_D_BOOST
++                                d_k_orig_layers = []
++                                for cache in self.kv_caches:
++                                    d_k_orig_layers.append(
++                                        cache[0, d_idx].clone())
++                                    cache[0, d_idx] *= b0
++                                anneal_state["d_boost"] = b0
++                                anneal_state["d_boost_step"] = (
++                                    (b0 - 1.0) / _SKIPPAD_KV_ANNEAL_STEPS)
++                                anneal_state["d_k_orig"] = d_k_orig_layers
++                                anneal_state["d_block_ids"] = list(
++                                    d_idx.cpu().numpy())
++                            # D K-fade: weaken D's K over steps.
++                            if _SKIPPAD_KV_D_FADE > 0:
++                                d_k_orig_layers = []
++                                for cache in self.kv_caches:
++                                    d_k_orig_layers.append(
++                                        cache[0, d_idx].clone())
++                                fade_target = _SKIPPAD_KV_D_FADE
++                                steps = _SKIPPAD_KV_ANNEAL_STEPS
++                                if _SKIPPAD_KV_D_FADE_RECOVER:
++                                    # B: 1.0→fade over half, fade→1.0 over
++                                    # other half. fade_step for first half.
++                                    half = max(1, steps // 2)
++                                    anneal_state["d_fade_step"] = (
++                                        (1.0 - fade_target) / half)
++                                    anneal_state["d_fade_phase"] = "down"
++                                    anneal_state["d_fade_half"] = half
++                                else:
++                                    # A: 1.0→fade over all steps. Stays.
++                                    anneal_state["d_fade_step"] = (
++                                        (1.0 - fade_target) / steps)
++                                anneal_state["d_fade"] = 1.0
++                                anneal_state["d_fade_target"] = fade_target
++                                anneal_state["d_fade_recover"] = (
++                                    _SKIPPAD_KV_D_FADE_RECOVER)
++                                anneal_state["d_k_orig"] = d_k_orig_layers
++                                anneal_state["d_block_ids"] = list(
++                                    d_idx.cpu().numpy())
++                            self._kv_anneal_state[main_req_id] = (
++                                anneal_state)
++                            extra = ""
++                            if _SKIPPAD_KV_D_BOOST > 0:
++                                extra = (f", D-boost="
++                                         f"{_SKIPPAD_KV_D_BOOST:.1f}")
++                            if _SKIPPAD_KV_D_FADE > 0:
++                                mode = ("fade+recover"
++                                        if _SKIPPAD_KV_D_FADE_RECOVER
++                                        else "fade")
++                                extra = (f", D-{mode}="
++                                         f"{_SKIPPAD_KV_D_FADE:.1f}")
++                            logger.info(
++                                "[KV anneal] req %s: initialized %s, "
++                                "alpha=%.2f→1.0 over %d steps%s",
++                                main_req_id,
++                                "norm→orig"
++                                if _SKIPPAD_KV_ANNEAL_NORM
++                                else ("dtile→orig"
++                                      if _SKIPPAD_KV_ANNEAL_DTILE
++                                      else "dmean→orig"),
++                                a0, _SKIPPAD_KV_ANNEAL_STEPS,
++                                extra)
++
++            # SkipPAD: unmask the D' portion of PAD after injection.
++            if main_req_id in self._skip_pad_info:
++                pad_start, pad_len = self._skip_pad_info[main_req_id]
++                # Use this chunk's size for unmask (pad_start/pad_len
++                # are already adjusted from previous injections).
++                d_prime_tokens = n * self.cache_config.block_size
++                # Total D' injected so far (for QR attention scope).
++                total_cursor = self._d_prime_inject_cursor.get(
++                    main_req_id, n)
++                d_prime_total = total_cursor * self.cache_config.block_size
++
++                if _SKIPPAD_GRADUAL_UNMASK > 0:
++                    # Gradual unmask: keep D' masked, reveal progressively
++                    # in subsequent decode steps. Store total D' to reveal.
++                    self._gradual_unmask[main_req_id] = (
++                        d_prime_tokens, 0)
++                    # Invalidate cache but don't change mask yet.
++                    self._skip_pad_bt_row_cache.pop(main_req_id, None)
++                    self._skip_pad_bt_last_nblk.pop(main_req_id, None)
++                    logger.info(
++                        "[SkipPAD] req %s: gradual unmask scheduled, "
++                        "%d D' tokens, %d blocks/step",
++                        main_req_id, d_prime_tokens,
++                        _SKIPPAD_GRADUAL_UNMASK)
++                elif d_prime_tokens >= pad_len:
++                    # All PAD replaced by D': fully unmask
++                    del self._skip_pad_info[main_req_id]
++                    self._skip_pad_bt_row_cache.pop(main_req_id, None)
++                    self._skip_pad_bt_last_nblk.pop(main_req_id, None)
++                    logger.info(
++                        "[SkipPAD] req %s: fully unmasked after D' inject",
++                        main_req_id)
++                else:
++                    # Partial: mask only remaining unused PAD.
++                    # pad_start changes → cached rearrangement is stale.
++                    new_start = pad_start + d_prime_tokens
++                    new_len = pad_len - d_prime_tokens
++                    self._skip_pad_info[main_req_id] = (new_start, new_len)
++                    self._skip_pad_bt_row_cache.pop(main_req_id, None)
++                    self._skip_pad_bt_last_nblk.pop(main_req_id, None)
++                    logger.info(
++                        "[SkipPAD] req %s: partial unmask, remaining "
++                        "pad_start=%d pad_len=%d",
++                        main_req_id, new_start, new_len)
++
++            # Q inplace reprefill: trigger after D' remapped into main's PAD.
++            # _skip_pad_info updated above so _run_q_inplace_reprefills will
++            # see the correct remaining-PAD state when building attn metadata.
++            # Use d_prime_total (all injected D') so QR attention sees ALL
++            # previously injected chunks, not just the current one.
++            # SKIPPAD_QR_SKIP_FIRST_N: skip QR on first N remaps (isolate
++            # "per-chunk QR" vs "incremental injection" effect).
++            self._d_prime_remap_count[main_req_id] = (
++                self._d_prime_remap_count.get(main_req_id, 0) + 1)
++            _qr_remap_idx = self._d_prime_remap_count[main_req_id]
++            if (_SKIPPAD_QR_SKIP_FIRST_N > 0
++                    and _qr_remap_idx <= _SKIPPAD_QR_SKIP_FIRST_N):
++                logger.info(
++                    "[QR skipped] req %s: remap #%d ≤ skip_first_N=%d",
++                    main_req_id, _qr_remap_idx, _SKIPPAD_QR_SKIP_FIRST_N)
++            elif main_req_id in self._main_q_reprefill_info:
++                if _SKIPPAD_GRADUAL_UNMASK > 0 and main_req_id in self._gradual_unmask:
++                    # Defer QR until gradual unmask completes — doing QR now
++                    # would let Q see D' during reprefill but D' is still
++                    # masked during decode, causing inconsistency.
++                    self._deferred_q_reprefill[main_req_id] = d_prime_total
++                    logger.info(
++                        "[QR deferred] req %s: QR deferred until gradual "
++                        "unmask completes", main_req_id)
++                else:
++                    q_ids, pad_start_orig, pad_len_orig = (
++                        self._main_q_reprefill_info[main_req_id])
++                    self._pending_q_inplace.append(
++                        (main_req_id, q_ids, pad_start_orig,
++                         pad_len_orig, d_prime_total))
++                    # Mask G_pre: record pre-injection decode token positions.
++                    # Use original pad_start/len for physical position calc.
++                    if main_req_id in self._gpre_alpha:
++                        _ri = self.input_batch.req_id_to_index.get(
++                            main_req_id)
++                        if _ri is not None:
++                            _nc = (self.input_batch
++                                   .num_computed_tokens_cpu[_ri])
++                            _gpre_start = (pad_start_orig
++                                           + pad_len_orig
++                                           + len(q_ids))
++                            _gpre_count = _nc - _gpre_start
++                            logger.info(
++                                "[MaskGpre] req %s: nc=%d gpre_start=%d "
++                                "gpre_count=%d (pad_start=%d pad_len=%d "
++                                "q_len=%d)",
++                                main_req_id, _nc, _gpre_start,
++                                _gpre_count, pad_start_orig,
++                                pad_len_orig, len(q_ids))
++                            if _gpre_count > 0:
++                                self._pending_gpre_mask.append(
++                                    (main_req_id, _gpre_start,
++                                     _gpre_count))
++
++        # Q re-prefill: copy Q-token KV slots from Q_reprefill into main's Q positions.
++        # Runs before the forward pass so the updated Q KV is visible this step.
++        for src_slots, dst_slots in scheduler_output.pending_q_reprefill_slot_copies:
++            if not self.kv_caches:
++                continue
++            copy_kv_slots_in_cache(src_slots, dst_slots, self.kv_caches)
++            logger.info(
++                "[Q re-prefill] Copied %d Q-token KV slots into main request",
++                len(src_slots))
++
++        # Gradual unmask: each step, reveal more D' blocks.
++        if self._gradual_unmask:
++            _bs = self.cache_config.block_size
++            _reveal_per_step = _SKIPPAD_GRADUAL_UNMASK * _bs  # tokens
++            for req_id in list(self._gradual_unmask.keys()):
++                if req_id not in self._skip_pad_info:
++                    self._gradual_unmask.pop(req_id, None)
++                    continue
++                d_prime_total, revealed = self._gradual_unmask[req_id]
++                remaining = d_prime_total - revealed
++                if remaining <= 0:
++                    self._gradual_unmask.pop(req_id, None)
++                    continue
++                reveal_now = min(_reveal_per_step, remaining)
++                new_revealed = revealed + reveal_now
++                pad_start, pad_len = self._skip_pad_info[req_id]
++                new_start = pad_start + reveal_now
++                new_len = pad_len - reveal_now
++                if new_len <= 0:
++                    del self._skip_pad_info[req_id]
++                    self._gradual_unmask.pop(req_id, None)
++                    logger.info(
++                        "[SkipPAD] req %s: gradual unmask complete "
++                        "(revealed %d tokens)", req_id, new_revealed)
++                    # Trigger deferred/staged QR at 100%.
++                    if req_id in self._deferred_q_reprefill:
++                        self._deferred_q_reprefill.pop(req_id)
++                        if req_id in self._main_q_reprefill_info:
++                            q_ids, ps, pl = (
++                                self._main_q_reprefill_info[req_id])
++                            self._pending_q_inplace.append(
++                                (req_id, q_ids, ps, pl, new_revealed))
++                            logger.info(
++                                "[GradualQR] req %s: final QR at 100%% "
++                                "(%d tokens)", req_id, new_revealed)
++                else:
++                    self._skip_pad_info[req_id] = (new_start, new_len)
++                    self._gradual_unmask[req_id] = (
++                        d_prime_total, new_revealed)
++                    # Synchronized staged QR: trigger QR at stage
++                    # boundaries during gradual unmask.
++                    if (_SKIPPAD_GRADUAL_QR_STAGES != 0
++                            and req_id in self._deferred_q_reprefill
++                            and req_id in self._main_q_reprefill_info
++                            and d_prime_total > 0):
++                        do_qr = False
++                        ns = _SKIPPAD_GRADUAL_QR_STAGES
++                        if ns == -1:
++                            # Every step
++                            do_qr = True
++                        else:
++                            stage_size = d_prime_total / ns
++                            prev_stage = int(revealed / stage_size)
++                            curr_stage = int(
++                                new_revealed / stage_size)
++                            do_qr = curr_stage > prev_stage
++                        if do_qr:
++                            q_ids, ps, pl = (
++                                self._main_q_reprefill_info[req_id])
++                            self._pending_q_inplace.append(
++                                (req_id, q_ids, ps, pl, new_revealed))
++                            logger.info(
++                                "[GradualQR] req %s: QR at "
++                                "%.0f%% (%d/%d tokens)",
++                                req_id, 100*new_revealed/d_prime_total,
++                                new_revealed, d_prime_total)
++                self._skip_pad_bt_row_cache.pop(req_id, None)
++                self._skip_pad_bt_last_nblk.pop(req_id, None)
++
+         # Add the new or resumed requests to the persistent batch.
+         # The smaller empty indices are filled first.
+         for request in reqs_to_add:
+@@ -701,6 +1500,411 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         # Refresh batch metadata with any pending updates.
+         self.input_batch.refresh_metadata()
+ 
++    def _run_q_inplace_reprefills(self) -> None:
++        """Re-compute Q KV using main request's block table in-place,
++        at physical positions (pad_start + pad_len + i).
++
++        Q-only: does NOT re-prefill pre-inject decode tokens. Decode tokens
++        keep their original KV (generated without D'), providing a truthful
++        signal to the model. Only Q's KV is updated to attend D+D'.
++
++        Called after D' injection (_update_states) and before _prepare_inputs.
++        Output logits are discarded; only KV-cache side-effect matters.
++        """
++        if not self._pending_q_inplace or not self.kv_caches:
++            return
++
++        bs = self.cache_config.block_size
++        device = self.device
++
++        all_tok_ids: list[int] = []
++        all_positions: list[int] = []
++        all_slots: list[int] = []
++        adj_bt_rows: list[list[int]] = []
++        adj_seq_lens: list[int] = []
++        rep_lens: list[int] = []  # q_len for each req
++
++        # CPU block table: shape [max_reqs, max_blocks_per_req]
++        bt_cpu_np = self.input_batch.block_table[0].block_table.np
++
++        for req_id, q_token_ids, pad_start, pad_len, d_prime_len in (
++                self._pending_q_inplace):
++            req_idx = self.input_batch.req_id_to_index.get(req_id)
++            if req_idx is None:
++                logger.warning(
++                    "[QReprefill] req %s not in batch, skipping", req_id)
++                continue
++
++            q_len = len(q_token_ids)
++            # Physical Q start in block table
++            q_phys_start = pad_start + pad_len
++            bt_row = bt_cpu_np[req_idx].tolist()
++
++            # Token ids: Q (+ optionally G_pre)
++            all_tok_ids.extend(q_token_ids)
++
++            # Positions: physical (same as original combined prefill)
++            for k in range(q_len):
++                all_positions.append(q_phys_start + k)
++
++            # slot_mapping: physical KV-cache slots
++            for k in range(q_len):
++                phys_pos = q_phys_start + k
++                phys_blk = bt_row[phys_pos // bs]
++                all_slots.append(phys_blk * bs + phys_pos % bs)
++
++            # Extended QR: also re-prefill G_pre tokens so their KV
++            # is recomputed in the D+D' context.
++            gpre_count = 0
++            if _SKIPPAD_QR_EXTEND_GPRE:
++                nc = self.input_batch.num_computed_tokens_cpu[req_idx]
++                gpre_phys_start = q_phys_start + q_len
++                gpre_count = nc - gpre_phys_start
++                if gpre_count > 0:
++                    # Read G_pre token IDs from input_batch
++                    gpre_ids = self.input_batch.token_ids_cpu[
++                        req_idx,
++                        gpre_phys_start:gpre_phys_start + gpre_count
++                    ].tolist()
++                    all_tok_ids.extend(gpre_ids)
++                    for k in range(gpre_count):
++                        all_positions.append(gpre_phys_start + k)
++                    for k in range(gpre_count):
++                        phys_pos = gpre_phys_start + k
++                        phys_blk = bt_row[phys_pos // bs]
++                        all_slots.append(phys_blk * bs + phys_pos % bs)
++
++            reprefill_len = q_len + gpre_count
++
++            # Adjusted block table and seq_len: remove remaining PAD so
++            # reprefill attends only to D + D' (SkipPAD for leftover PAD).
++            # seq_len = pad_start + pad_len + q_len (physical, before rearrange)
++            # After rearrange (removing remaining PAD blocks):
++            # effective seq_len = pad_start + d_prime_len + q_len + gpre_count
++            total_seq_len = pad_start + d_prime_len + q_len + gpre_count
++            if req_id in self._skip_pad_info:
++                sp_start, sp_len = self._skip_pad_info[req_id]
++                sp_blk = sp_start // bs
++                num_sp_blk = (sp_len + bs - 1) // bs
++                tail_start = sp_blk + num_sp_blk
++                tail = bt_row[tail_start:]
++                adj_row = bt_row[:sp_blk] + tail + [0] * (
++                    len(bt_row) - sp_blk - len(tail))
++            else:
++                adj_row = list(bt_row)
++
++            adj_bt_rows.append(adj_row)
++            adj_seq_lens.append(total_seq_len)
++            rep_lens.append(reprefill_len)
++            logger.info(
++                "[QReprefill] req %s: q_len=%d q_start=%d "
++                "d_prime_len=%d gpre_count=%d",
++                req_id, q_len, q_phys_start, d_prime_len, gpre_count)
++
++        if not rep_lens:
++            return
++
++        total_q = sum(rep_lens)
++        n_reqs = len(rep_lens)
++        max_blocks = max(len(r) for r in adj_bt_rows)
++
++        # --- Build GPU tensors ---
++        input_ids_gpu = torch.tensor(
++            all_tok_ids, dtype=torch.int32, device=device)
++        positions_gpu = torch.tensor(
++            all_positions, dtype=torch.int64, device=device)
++        slot_mapping_gpu = torch.tensor(
++            all_slots, dtype=torch.int64, device=device)
++
++        # Block table: [n_reqs, max_blocks] — SkipPAD-adjusted layout
++        bt_data = [
++            r[:max_blocks] + [0] * max(0, max_blocks - len(r))
++            for r in adj_bt_rows
++        ]
++        block_table_gpu = torch.tensor(
++            bt_data, dtype=torch.int32, device=device)
++
++        # cumulative query starts: [0, rep_len_0, rep_len_0+rep_len_1, ...]
++        cumsum = [0]
++        for l in rep_lens:
++            cumsum.append(cumsum[-1] + l)
++        query_start_loc_gpu = torch.tensor(
++            cumsum, dtype=torch.int32, device=device)
++
++        seq_lens_gpu = torch.tensor(
++            adj_seq_lens, dtype=torch.int32, device=device)
++
++        max_seq_len = max(adj_seq_lens)
++        max_q_len = max(rep_lens)
++
++        num_computed_cpu = torch.tensor(
++            [adj_seq_lens[i] - rep_lens[i] for i in range(n_reqs)],
++            dtype=torch.int32)
++
++        # --- Build CommonAttentionMetadata ---
++        from vllm.v1.attention.backends.utils import CommonAttentionMetadata
++        common_meta = CommonAttentionMetadata(
++            query_start_loc=query_start_loc_gpu,
++            query_start_loc_cpu=query_start_loc_gpu.cpu(),
++            seq_lens=seq_lens_gpu,
++            seq_lens_cpu=seq_lens_gpu.cpu(),
++            num_computed_tokens_cpu=num_computed_cpu,
++            num_reqs=n_reqs,
++            num_actual_tokens=total_q,
++            max_query_len=max_q_len,
++            max_seq_len=max_seq_len,
++            block_table_tensor=block_table_gpu,
++            slot_mapping=slot_mapping_gpu,
++            causal=True,
++        )
++
++        # --- Build per-layer attention metadata ---
++        attn_metadata: dict = {}
++        for kv_cache_group_id, kv_cache_group_spec in enumerate(
++                self.kv_cache_config.kv_cache_groups):
++            for attn_group in self.attn_groups[kv_cache_group_id]:
++                builder = attn_group.get_metadata_builder()
++                attn_meta_i = builder.build(
++                    common_prefix_len=0,
++                    common_attn_metadata=common_meta,
++                    fast_build=True,  # skip AOT scheduling
++                )
++                for layer_name in attn_group.layer_names:
++                    attn_metadata[layer_name] = attn_meta_i
++
++        # --- Save old Q KV for blending (if QR blend enabled) ---
++        old_q_kvs: list[torch.Tensor] = []
++        if _SKIPPAD_QR_KV_BLEND and _SKIPPAD_KV_BLEND_ALPHA < 1.0:
++            blk_ids = slot_mapping_gpu // bs
++            offsets = slot_mapping_gpu % bs
++            for cache in self.kv_caches:
++                # cache: [2, total_blocks, block_size, num_kv_heads, head_size]
++                old_q_kvs.append(cache[:, blk_ids, offsets].clone())
++
++        # --- Mini forward pass ---
++        # KV for Q tokens written to main's slots as side effect of attention.
++        # Output logits discarded.
++        with set_forward_context(
++            attn_metadata, self.vllm_config,
++            num_tokens=total_q,
++        ):
++            self.model(
++                input_ids=input_ids_gpu,
++                positions=positions_gpu,
++            )
++
++        # --- Blend new Q KV with old Q KV (only if explicitly enabled) ---
++        if _SKIPPAD_QR_KV_BLEND and old_q_kvs:
++            alpha = _SKIPPAD_KV_BLEND_ALPHA
++            blk_ids = slot_mapping_gpu // bs
++            offsets = slot_mapping_gpu % bs
++            for cache, old_kv in zip(self.kv_caches, old_q_kvs):
++                cache[:, blk_ids, offsets] = (
++                    alpha * cache[:, blk_ids, offsets]
++                    + (1 - alpha) * old_kv)
++            logger.info(
++                "[QR KV blend] blended %d Q slots with alpha=%.2f",
++                total_q, alpha)
++
++        logger.info(
++            "[QReprefill] Inplace re-prefill done: "
++            "%d req(s), %d Q tokens",
++            n_reqs, total_q)
++
++    def _mask_gpre_kv(self) -> None:
++        """Zero out KV cache for G_pre (pre-injection decode) tokens.
++
++        After D' injection + Q re-prefill, G_pre tokens have stale KV
++        (computed without D' context).  Setting K=0, V=0 prevents G_post
++        tokens from incorporating G_pre's stale information:
++          - V=0 → zero value contribution regardless of attention weight.
++          - K=0 → neutral attention score (QK=0); small probability mass
++            wasted but no harmful value propagation.
++
++        Called right after _run_q_inplace_reprefills() so Q's fresh KV
++        is not affected.
++        """
++        if not self._pending_gpre_mask or not self.kv_caches:
++            self._pending_gpre_mask.clear()
++            return
++
++        bs = self.cache_config.block_size
++        bt_cpu_np = self.input_batch.block_table[0].block_table.np
++
++        for req_id, gpre_start, gpre_count in self._pending_gpre_mask:
++            req_idx = self.input_batch.req_id_to_index.get(req_id)
++            if req_idx is None:
++                continue
++            alpha = self._gpre_alpha.get(req_id, 0.0)
++            bt_row = bt_cpu_np[req_idx]
++
++            # Map G_pre physical positions → (block_id, offset) pairs.
++            blk_ids: list[int] = []
++            offsets: list[int] = []
++            for pos in range(gpre_start, gpre_start + gpre_count):
++                blk_ids.append(int(bt_row[pos // bs]))
++                offsets.append(pos % bs)
++
++            blk_t = torch.tensor(blk_ids, dtype=torch.long,
++                                 device=self.device)
++            off_t = torch.tensor(offsets, dtype=torch.long,
++                                 device=self.device)
++
++            # Scale K and V across all layers.
++            for cache in self.kv_caches:
++                # cache: [2, num_blocks, block_size, num_kv_heads, head_size]
++                cache[0, blk_t, off_t, :, :] *= alpha  # K
++                cache[1, blk_t, off_t, :, :] *= alpha  # V
++
++            logger.info(
++                "[MaskGpre] req %s: scaled K/V by %.2f for %d G_pre "
++                "tokens (phys pos %d–%d)",
++                req_id, alpha, gpre_count, gpre_start,
++                gpre_start + gpre_count - 1)
++
++        self._pending_gpre_mask.clear()
++
++    def _anneal_dprime_kv(self) -> None:
++        """Gradually increase D' KV blend alpha each decode step.
++
++        After D' injection, D' KV is blended as:
++            KV(D') = alpha * D'_orig + (1-alpha) * blend_target
++        where blend_target is either D_mean (original mode) or
++        D'_normalized (norm→orig mode). Alpha starts low and linearly
++        increases to 1.0.
++
++        If D K-boost is enabled, also anneals D's K scaling from
++        boost→1.0 over the same steps.
++        """
++        for req_id in list(self._kv_anneal_state.keys()):
++            state = self._kv_anneal_state[req_id]
++
++            # QR-pre-anneal: apply deferred init blend now (post-QR).
++            # At this point Q reprefill has completed reading the unblended
++            # D' KV (alpha=1.0), so we now blend cache to the initial alpha.
++            if state.get("pending_init_blend"):
++                a0 = _SKIPPAD_KV_ANNEAL_START
++                dp_idx = torch.tensor(
++                    state["dp_block_ids"], device=self.device)
++                num_layers = len(self.kv_caches)
++                for li, (cache, dp_orig, target) in enumerate(zip(
++                        self.kv_caches, state["dp_orig"],
++                        state["blend_target"])):
++                    in_range = (
++                        _SKIPPAD_LAYER_INJECT_START <= li
++                        < _SKIPPAD_LAYER_INJECT_END)
++                    if not in_range:
++                        la = 0.0
++                    elif _SKIPPAD_LAYER_ALPHA_GRADIENT:
++                        la = a0 * (li / (num_layers - 1))
++                    else:
++                        la = a0
++                    if not in_range and _SKIPPAD_LAYER_SKIP_ZERO:
++                        cache[:, dp_idx] = 0.0
++                    else:
++                        cache[:, dp_idx] = (
++                            la * dp_orig + (1 - la) * target)
++                state["pending_init_blend"] = False
++                logger.info(
++                    "[KV anneal] req %s: deferred init blend applied post-QR (alpha=%.2f)",
++                    req_id, a0)
++
++            # Skip the injection step (initial alpha already applied).
++            if state.get("skip_first"):
++                state["skip_first"] = False
++                continue
++
++            if state["steps_remaining"] <= 0:
++                # Clean up: free stored tensors.
++                del self._kv_anneal_state[req_id]
++                continue
++
++            state["alpha"] = min(
++                1.0, state["alpha"] + state["alpha_step"])
++            state["steps_remaining"] -= 1
++            alpha = state["alpha"]
++
++            # D' KV annealing with optional per-layer control.
++            dp_idx = torch.tensor(
++                state["dp_block_ids"], device=self.device)
++            num_layers = len(self.kv_caches)
++            for li, (cache, dp_orig, target) in enumerate(zip(
++                    self.kv_caches, state["dp_orig"],
++                    state["blend_target"])):
++                # Per-layer alpha adjustment.
++                in_range = (
++                    _SKIPPAD_LAYER_INJECT_START <= li
++                    < _SKIPPAD_LAYER_INJECT_END)
++                if not in_range:
++                    # Outside injection range: skip (already set).
++                    continue
++                elif _SKIPPAD_LAYER_ALPHA_GRADIENT:
++                    layer_alpha = alpha * (li / (num_layers - 1))
++                else:
++                    layer_alpha = alpha
++                cache[:, dp_idx] = (
++                    layer_alpha * dp_orig
++                    + (1 - layer_alpha) * target)
++
++            # D K-boost annealing: scale D's K back toward original.
++            if "d_boost" in state:
++                state["d_boost"] = max(
++                    1.0, state["d_boost"] - state["d_boost_step"])
++                d_idx = torch.tensor(
++                    state["d_block_ids"], device=self.device)
++                beta = state["d_boost"]
++                for cache, d_k_orig in zip(
++                        self.kv_caches, state["d_k_orig"]):
++                    cache[0, d_idx] = beta * d_k_orig
++
++            # D K-fade: weaken D's K as D' strengthens.
++            if "d_fade" in state:
++                d_idx = torch.tensor(
++                    state["d_block_ids"], device=self.device)
++                if state.get("d_fade_recover"):
++                    # Approach B: down then up.
++                    if state["d_fade_phase"] == "down":
++                        state["d_fade"] = max(
++                            state["d_fade_target"],
++                            state["d_fade"]
++                            - state["d_fade_step"])
++                        if state["d_fade"] <= state["d_fade_target"]:
++                            state["d_fade_phase"] = "up"
++                    else:
++                        state["d_fade"] = min(
++                            1.0,
++                            state["d_fade"]
++                            + state["d_fade_step"])
++                else:
++                    # Approach A: fade down, stay.
++                    state["d_fade"] = max(
++                        state["d_fade_target"],
++                        state["d_fade"] - state["d_fade_step"])
++                beta = state["d_fade"]
++                for cache, d_k_orig in zip(
++                        self.kv_caches, state["d_k_orig"]):
++                    cache[0, d_idx] = beta * d_k_orig
++
++            if state["steps_remaining"] <= 0:
++                # Restore D K to exact original on completion.
++                if "d_k_orig" in state and "d_fade" not in state:
++                    d_idx = torch.tensor(
++                        state["d_block_ids"], device=self.device)
++                    for cache, d_k_orig in zip(
++                            self.kv_caches, state["d_k_orig"]):
++                        cache[0, d_idx] = d_k_orig
++                # For d_fade approach A, D stays at fade_target.
++                # For d_fade approach B, D should be back at ~1.0.
++                if "d_fade" in state and state["d_fade_recover"]:
++                    d_idx = torch.tensor(
++                        state["d_block_ids"], device=self.device)
++                    for cache, d_k_orig in zip(
++                            self.kv_caches, state["d_k_orig"]):
++                        cache[0, d_idx] = d_k_orig
++                logger.info(
++                    "[KV anneal] req %s: done (alpha=1.0)", req_id)
++                del self._kv_anneal_state[req_id]
++
+     def _update_states_after_model_execute(
+             self, output_token_ids: torch.Tensor) -> None:
+         """Update the cached states after model execution.
+@@ -936,10 +2140,14 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         assert total_num_scheduled_tokens > 0
+         num_reqs = self.input_batch.num_reqs
+         assert num_reqs > 0
++        # SkipPAD: list of (req_index, pad_start, pad_len) for reqs with
++        # active PAD masking. Used for seq_lens and block_table adjustments.
++        _skip_pad_reqs: list[tuple[int, int, int]] = []
+ 
+-        # OPTIMIZATION: Start copying the block table first.
+-        # This way, we can overlap the copy with the following CPU operations.
+-        self.input_batch.block_table.commit_block_table(num_reqs)
++        # NOTE: block_table commit is DEFERRED until after slot_mapping
++        # computation so we can rearrange the CPU table for SkipPAD requests
++        # before the CPU→GPU copy.  This eliminates per-step GPU tensor
++        # manipulation that caused stuttering on Qwen models.
+ 
+         # Get the number of scheduled tokens for each request.
+         req_ids = self.input_batch.req_ids
+@@ -963,6 +2171,35 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+                arange,
+                out=positions_np)
+ 
++        # SkipPAD: for combined D+Q prefill, add pad_len to Q positions
++        # so RoPE and slot_mapping correctly skip the PAD region.
++        if self._skip_pad_info:
++            tok_offset = 0
++            for i in range(num_reqs):
++                req_id = req_ids[i]
++                ns = num_scheduled_tokens[i]
++                if req_id in self._skip_pad_info:
++                    pad_start, pad_len = self._skip_pad_info[req_id]
++                    nc = self.input_batch.num_computed_tokens_cpu[i]
++                    if nc == 0 and ns > pad_start:
++                        # Combined D+Q prefill: Q starts at pad_start
++                        positions_np[tok_offset + pad_start:
++                                     tok_offset + ns] += pad_len
++                        # Rearrange block table so attention sees
++                        # [D blocks, Q blocks] instead of [D, PAD(garbage)].
++                        if not _SKIPPAD_NO_REARRANGE:
++                            _skip_pad_reqs.append((i, pad_start, pad_len))
++                        # DEBUG: trace SkipPAD prefill
++                        if _SKIPPAD_DEBUG:
++                            _pos_d = positions_np[tok_offset:tok_offset+pad_start]
++                            _pos_q = positions_np[tok_offset+pad_start:tok_offset+ns]
++                            print(f"[SKIPPAD-DBG] PREFILL req={req_id[:8]} "
++                                  f"ns={ns} pad_start={pad_start} pad_len={pad_len} "
++                                  f"pos_d=[{_pos_d[0]}..{_pos_d[-1]}] ({len(_pos_d)}) "
++                                  f"pos_q=[{_pos_q[0]}..{_pos_q[-1]}] ({len(_pos_q)})",
++                                  flush=True)
++                tok_offset += ns
++
+         # Calculate M-RoPE positions.
+         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
+         if self.uses_mrope:
+@@ -1035,6 +2272,27 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         self.input_batch.block_table.commit_slot_mapping(
+             total_num_scheduled_tokens)
+ 
++        # SkipPAD gap-close experiment: after slot_mapping is computed
++        # (using gapped positions), close the RoPE gap so the model
++        # sees contiguous positions for D and Q.  Controlled by env var.
++        if _SKIPPAD_NO_GAP and self._skip_pad_info:
++            tok_offset = 0
++            for i in range(num_reqs):
++                req_id = req_ids[i]
++                ns = num_scheduled_tokens[i]
++                if req_id in self._skip_pad_info:
++                    pad_start, pad_len = self._skip_pad_info[req_id]
++                    nc = self.input_batch.num_computed_tokens_cpu[i]
++                    if nc == 0 and ns > pad_start:
++                        # Prefill: Q positions had +pad_len, remove it
++                        positions_np[tok_offset + pad_start:
++                                     tok_offset + ns] -= pad_len
++                    elif nc >= pad_start + pad_len:
++                        # Decode: position was nc, should be nc - pad_len
++                        positions_np[tok_offset:
++                                     tok_offset + ns] -= pad_len
++                tok_offset += ns
++
+         # Prepare the attention metadata.
+         self.query_start_loc.np[0] = 0
+         self.query_start_loc.np[1:num_reqs + 1] = cu_num_tokens
+@@ -1074,6 +2332,20 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         # Record the index of requests that should not be sampled,
+         # so that we could clear the sampled tokens before returning
+         discard_requests_mask = self.seq_lens.np[:num_reqs] < num_tokens_np
++
++        # SkipPAD: combined D+Q prefill IS a complete prefill — must sample.
++        # seq_lens = combined = num_tokens - pad_len (correct for attention),
++        # but the discard check sees it as incomplete. Override.
++        if self._skip_pad_info:
++            for i in range(num_reqs):
++                req_id = self.input_batch.req_ids[i]
++                if req_id in self._skip_pad_info and discard_requests_mask[i]:
++                    pad_start, _ = self._skip_pad_info[req_id]
++                    nc = self.input_batch.num_computed_tokens_cpu[i]
++                    ns = num_scheduled_tokens[i]
++                    if nc == 0 and ns > pad_start:
++                        discard_requests_mask[i] = False
++
+         discard_request_indices = np.nonzero(discard_requests_mask)[0]
+         self.num_discarded_requests = len(discard_request_indices)
+         self.discard_request_indices.np[:self.num_discarded_requests] = (
+@@ -1081,6 +2353,70 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+ 
+         self.discard_request_indices.copy_to_gpu(self.num_discarded_requests)
+ 
++        # SkipPAD: override seq_lens to exclude PAD from attention.
++        req_ids = self.input_batch.req_ids
++        if not _SKIPPAD_NO_REARRANGE:
++          for i in range(num_reqs):
++            req_id = req_ids[i]
++            if req_id not in self._skip_pad_info:
++                continue
++            pad_start, pad_len = self._skip_pad_info[req_id]
++            nc = self.input_batch.num_computed_tokens_cpu[i]
++            if nc < pad_start + pad_len:
++                continue
++            ns = num_scheduled_tokens[i]
++            q_seen = nc - (pad_start + pad_len)
++            new_sl = pad_start + q_seen + ns
++            self.seq_lens.np[i] = new_sl
++            _skip_pad_reqs.append((i, pad_start, pad_len))
++            # DEBUG: trace first 5 decode steps
++            if _SKIPPAD_DEBUG:
++                _dbg_key = f"_skippad_dbg_{req_id}"
++                _dbg_n = getattr(self, _dbg_key, 0)
++                if _dbg_n < 5:
++                    _orig_sl = nc + ns
++                    _pos = positions_np[0] if total_num_scheduled_tokens == 1 else "?"
++                    print(f"[SKIPPAD-DBG] DECODE req={req_id[:8]} step={_dbg_n} "
++                          f"nc={nc} ns={ns} pos={_pos} "
++                          f"orig_sl={_orig_sl} new_sl={new_sl} "
++                          f"q_seen={q_seen} pad_start={pad_start} pad_len={pad_len}",
++                          flush=True)
++                    setattr(self, _dbg_key, _dbg_n + 1)
++        # --- Deferred block table commit with CPU-side rearrangement ---
++        # For SkipPAD requests, temporarily rearrange the CPU block table
++        # to [D, Q+decode, PAD] before the CPU→GPU copy.  This gives the
++        # GPU a clean, pre-rearranged table without any per-step GPU tensor
++        # manipulation (which caused stuttering on Qwen models).
++        #
++        # To avoid torch.cuda.synchronize() (which would stall the pipeline),
++        # we defer the CPU restore to the BEGINNING of the next _prepare_inputs
++        # call.  By that time the non_blocking commit has long completed.
++        if _skip_pad_reqs:
++            self.seq_lens.copy_to_gpu()
++            seq_lens = self.seq_lens.gpu[:num_reqs]
++            max_seq_len = self.seq_lens.np[:num_reqs].max().item()
++            # Rearrange CPU block table, commit. Restore is deferred.
++            _bs = self.vllm_config.cache_config.block_size
++            _bt_restore: list[tuple] = []  # (bt_np, req_idx, orig_row)
++            for bt in self.input_batch.block_table.block_tables:
++                bt_np = bt.block_table.np
++                for req_idx, pad_start, pad_len in _skip_pad_reqs:
++                    _bt_restore.append(
++                        (bt_np, req_idx, bt_np[req_idx].copy()))
++                    pad_blk = pad_start // _bs
++                    num_pad_blk = pad_len // _bs
++                    tail_start = pad_blk + num_pad_blk
++                    row = bt_np[req_idx]
++                    tail = row[tail_start:].copy()
++                    n_tail = len(tail)
++                    row[pad_blk:pad_blk + n_tail] = tail
++                    row[pad_blk + n_tail:] = 0
++            self.input_batch.block_table.commit_block_table(num_reqs)
++            # Save for deferred restore (next step beginning).
++            self._skip_pad_bt_pending_restore = _bt_restore
++        else:
++            self.input_batch.block_table.commit_block_table(num_reqs)
++
+         # Copy the tensors to the GPU.
+         self._prepare_input_ids(total_num_scheduled_tokens, cu_num_tokens)
+ 
+@@ -1143,6 +2479,19 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+         seq_lens_cpu = self.seq_lens.cpu[:num_reqs]
+         num_computed_tokens_cpu = (
+             self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs])
++
++        # SkipPAD: adjust num_computed_tokens_cpu to exclude PAD,
++        # matching the seq_lens adjustment above.  Without this the
++        # attention kernel sees num_computed > seq_len which corrupts
++        # the causal mask.
++        if _skip_pad_reqs:
++            num_computed_tokens_cpu = num_computed_tokens_cpu.clone()
++            for req_idx, pad_start, pad_len in _skip_pad_reqs:
++                nc = num_computed_tokens_cpu[req_idx].item()
++                if nc >= pad_start + pad_len:
++                    new_nc = nc - pad_len
++                    num_computed_tokens_cpu[req_idx] = new_nc
++
+         spec_decode_common_attn_metadata = None
+         if use_spec_decode:
+             self.num_accepted_tokens.np[:num_reqs] = (
+@@ -1175,6 +2524,11 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+             else:
+                 blk_table = self.input_batch.block_table[kv_cache_group_id]
+                 blk_table_tensor = blk_table.get_device_tensor(num_reqs)
++
++                # SkipPAD block table rearrangement is now done on CPU
++                # before commit_block_table above.  GPU block table is
++                # already in [D, Q+decode] layout at this point.
++
+                 slot_mapping = blk_table.slot_mapping.gpu[:
+                                                           total_num_scheduled_tokens]
+ 
+@@ -2235,6 +3589,15 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+     ) -> Union[ModelRunnerOutput, AsyncModelRunnerOutput, IntermediateTensors]:
+         with record_function_or_nullcontext("Preprocess"):
+             with self.synchronize_input_prep():
++                # SkipPAD: restore CPU block table rows rearranged in the
++                # previous step's _prepare_inputs.  Must happen BEFORE
++                # _update_states which may append_row to the block table.
++                if self._skip_pad_bt_pending_restore:
++                    for bt_np, req_idx, orig_row in (
++                            self._skip_pad_bt_pending_restore):
++                        bt_np[req_idx] = orig_row
++                    self._skip_pad_bt_pending_restore = None
++
+                 # Update persistent batch states.
+                 self._update_states(scheduler_output)
+ 
+@@ -2250,6 +3613,21 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+                         "logprobs for prompt tokens, tokens, please disable "
+                         "it when the requests need prompt logprobs")
+ 
++                # Q inplace reprefill: re-compute Q KV with D+D' context
++                # before the main forward pass (KV written to main's Q slots).
++                if self._pending_q_inplace:
++                    self._run_q_inplace_reprefills()
++                    self._pending_q_inplace.clear()
++
++                # Mask G_pre: zero out stale KV of pre-injection decode
++                # tokens so G_post only attends to D+D'+Q (fresh KV).
++                if self._pending_gpre_mask:
++                    self._mask_gpre_kv()
++
++                # D' KV blend annealing: gradually increase alpha each step.
++                if self._kv_anneal_state:
++                    self._anneal_dprime_kv()
++
+                 # Prepare the decoder inputs.
+                 (attn_metadata, logits_indices, spec_decode_metadata,
+                  num_scheduled_tokens_np, spec_decode_common_attn_metadata,

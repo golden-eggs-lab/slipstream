@@ -1,0 +1,90 @@
+# Methods for Exp 1. Each method overrides:
+#   - method_arg: --method value passed to eval_*.py
+#   - env: dict of env vars to set
+# APC default ON (SKIPPAD_INJECTION_AWARE_APC=1) for all methods on
+# MTRAG to enable cross-turn caching; for single-turn benches APC ON is
+# also safe (just no shared prefix to hit).
+
+baseline:
+  method_arg: baseline
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1
+  # No streaming inject env vars — pure D-only generation
+
+static_seq:
+  method_arg: static_seq
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1
+  # D + D' retrieved upfront, single forward pass
+
+# ── Exp 2: PipeRAG conceptual baseline (multi-round). Pipelined stale-prefetch,
+# NO mid-stream injection: turn N = fresh D_N + STALE D'_{N-1} (prefetched during
+# turn N-1) prefilled together → generate; D'_N prefetched off-path for turn N+1.
+# Compare vs `ours` on MTRAG (multi-turn): ours injects FRESH D' this turn at lower
+# TTFT (prefill D only); piperag prefills D+D'_stale (higher TTFT, D' lags 1 turn).
+piperag:
+  method_arg: piperag
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1   # same cross-turn caching as static_seq/ours (fair)
+
+ours:
+  method_arg: skippad
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1
+    SKIPPAD_SHADOW_ATTEND_D: 1               # Method A
+    SKIPPAD_KV_ANNEAL_START: 0.9             # Method A anneal start alpha
+    SKIPPAD_KV_ANNEAL_STEPS: 20
+    SKIPPAD_INCREMENTAL_INJECT: 1            # Branch ④ incremental inject
+    SKIPPAD_STREAMING_INJECT: 1              # Branch ④ streaming retrieve
+    SKIPPAD_STREAMING_INJECT_NO_STABLE: 1    # No early stop
+    SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1   # OLD linear K' ramp
+
+# ── Exp 2: ours + multi-round stale-inject (= ours, augmented). On top of the fresh
+# per-round D' inject, ALSO inject the PREVIOUS round's docs (stale but multi-round-
+# correlated) into the inject stream — off-path, TTFT-lossless free context that
+# prefill-bound PipeRAG cannot match. Single-turn benches → no stale → == ours.
+ours_stale:
+  method_arg: skippad
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1
+    SKIPPAD_SHADOW_ATTEND_D: 1
+    SKIPPAD_KV_ANNEAL_START: 0.9
+    SKIPPAD_KV_ANNEAL_STEPS: 20
+    SKIPPAD_INCREMENTAL_INJECT: 1
+    SKIPPAD_STREAMING_INJECT: 1
+    SKIPPAD_STREAMING_INJECT_NO_STABLE: 1
+    SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1
+    SKIPPAD_MULTIROUND_STALE_INJECT: 1       # inject previous round's docs too
+
+# ── Exp 4 ablation methods (qwen-32b only). Same config as `ours`, one component off.
+# Both keep STREAMING_INJECT=1 → route through the APC-safe streaming-inject path.
+wo_attn:
+  # w/o attention management: D'-attend-D (Method A) + KV anneal + Q re-prefill all OFF.
+  # Streaming & chunked injection UNCHANGED (isolates attention management).
+  method_arg: skippad
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1
+    SKIPPAD_SHADOW_ATTEND_D: 0               # Method A OFF
+    SKIPPAD_KV_ANNEAL_START: 0               # anneal OFF
+    SKIPPAD_KV_ANNEAL_STEPS: 20
+    SKIPPAD_INCREMENTAL_INJECT: 1
+    SKIPPAD_STREAMING_INJECT: 1              # streaming STAYS ON
+    SKIPPAD_STREAMING_INJECT_NO_STABLE: 1
+    SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1
+    SKIPPAD_NO_Q_REPREFILL: 1               # Q re-prefill OFF
+
+wo_stream:
+  # w/o streaming & chunk injection: D' from ONE fresh blocking search at nprobe_high
+  # (no mid-flight return), injected ONCE. Attention management UNCHANGED.
+  method_arg: skippad
+  env:
+    SKIPPAD_INJECTION_AWARE_APC: 1
+    SKIPPAD_SHADOW_ATTEND_D: 1               # attn mgmt STAYS ON
+    SKIPPAD_KV_ANNEAL_START: 0.9
+    SKIPPAD_KV_ANNEAL_STEPS: 20
+    SKIPPAD_INCREMENTAL_INJECT: 1
+    SKIPPAD_STREAMING_INJECT: 1              # stays on → APC-safe inject path
+    SKIPPAD_STREAMING_INJECT_NO_STABLE: 1
+    SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1
+    SKIPPAD_WO_STREAMING: 1                  # one fresh search + single inject
+
