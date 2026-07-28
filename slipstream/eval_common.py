@@ -930,7 +930,7 @@ async def run_masked_pad_streaming_inject(
     # [★ADOPTED] This IS Slipstream's periodic-injection consumer (paper §4.3): it lays out
     # [D][PAD][Q] and emits D' in periodic chunks mid-decode — the "ours" run path.
     if int(os.environ.get("SKIPPAD_NO_Q_REPREFILL", "0")):
-        do_qr = False          # [⊘ABLATION] wo_attn disables Q re-prefill (attention mgmt off). Default OFF.
+        do_qr = False          # [⊘ABLATION] wo_attn (Exp 5, "w/o integ") disables Q re-prefill — one prong of ablating mid-decode context integration. Default OFF.
     # Two independent toggles for prefix caching (default OFF on both →
     # bit-identical to historical behavior):
     #
@@ -1126,7 +1126,7 @@ async def run_masked_pad_streaming_inject(
                 t_first = now
             t_last_main = now
             text = out.outputs[0].text
-            # Exp3 generation-as-query: expose generated-so-far to the retrieve
+            # Generation-as-query: expose generated-so-far to the retrieve
             # producer so it can re-query with the model's own output. Inert when
             # gen_text_holder is None (all existing callers) → no behavior change.
             if gen_text_holder is not None:

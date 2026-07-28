@@ -102,7 +102,7 @@ class AnnoyTreeWalker:
 
 class AnnoyWalkState:
     """Per-query adapter so AnnoyTreeWalker fits the (.advance / .get_topk) per-query
-    interface used by the e2e eval streaming path and by exp5's measure_state."""
+    interface used by the e2e eval streaming path and by the streaming-overhead study's measure_state."""
 
     def __init__(self, walker, emb):
         self._w = walker

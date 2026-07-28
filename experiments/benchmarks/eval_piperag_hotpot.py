@@ -1,9 +1,9 @@
 """
-Experiment 3 — HotpotQA + Chain-of-Thought: generation-as-query retrieval.
+HotpotQA + Chain-of-Thought: generation-as-query retrieval.
 
 WHY HOTPOTQA-COT (vs the ASQA version in eval_piperag_genq.py)
 ----------------------------------------------------------
-Exp3 (generation-as-query / RETRO / FLARE / PipeRAG-style: retrieve DURING a
+Generation-as-query (RETRO / FLARE / PipeRAG-style: retrieve DURING a
 single long generation, using the generated-so-far as the query) showed only a
 TINY gen-as-query quality benefit on ASQA — ASQA's retrieval needs are fixed by
 the question upfront, so re-querying with the generated text rarely surfaces a
@@ -586,7 +586,7 @@ def print_summary(results: list[dict], method: str):
     tot  = mean([r.get("genq_total_gen_ms")  for r in valid])
     ngen = mean([r.get("genq_num_generated") for r in valid])
 
-    print(f"\n=== HotpotQA Exp3 gen-as-query (CoT) [{method}] "
+    print(f"\n=== HotpotQA gen-as-query (CoT) [{method}] "
           f"({len(valid)}/{len(results)} valid) ===")
     print(f"  EM: {em:.3f}  Token-F1: {f1:.3f}")
     print(f"  Recall@D : {r_d:.3f}  Recall@D+D': {r_dp:.3f}")

@@ -56,11 +56,14 @@ ours_stale:
     SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1
     SKIPPAD_MULTIROUND_STALE_INJECT: 1       # inject previous round's docs too
 
-# ── Exp 4 ablation methods (qwen-32b only). Same config as `ours`, one component off.
+# ── Ablation methods (qwen-32b only). Same config as `ours`, one component off.
+#    wo_attn  = Experiment 5, "w/o integ"  (ablates mid-decode context integration)
+#    wo_stream = Experiment 6              (ablates periodic injection)
 # Both keep STREAMING_INJECT=1 → route through the APC-safe streaming-inject path.
 wo_attn:
-  # w/o attention management: D'-attend-D (Method A) + KV anneal + Q re-prefill all OFF.
-  # Streaming & chunked injection UNCHANGED (isolates attention management).
+  # Exp 5 "w/o integ" — ablates mid-decode context integration:
+  # D'-attend-D (Method A) + KV anneal + Q re-prefill all OFF. Streamed records stay
+  # merely present in the cache, not integrated. Periodic injection UNCHANGED (isolates integration).
   method_arg: skippad
   env:
     SKIPPAD_INJECTION_AWARE_APC: 1
@@ -74,12 +77,12 @@ wo_attn:
     SKIPPAD_NO_Q_REPREFILL: 1               # Q re-prefill OFF
 
 wo_stream:
-  # w/o streaming & chunk injection: D' from ONE fresh blocking search at nprobe_high
-  # (no mid-flight return), injected ONCE. Attention management UNCHANGED.
+  # Exp 6 — ablates periodic injection: D' from ONE fresh blocking search at nprobe_high
+  # (no mid-flight return), injected ONCE at the end. Mid-decode context integration UNCHANGED.
   method_arg: skippad
   env:
     SKIPPAD_INJECTION_AWARE_APC: 1
-    SKIPPAD_SHADOW_ATTEND_D: 1               # attn mgmt STAYS ON
+    SKIPPAD_SHADOW_ATTEND_D: 1               # integration STAYS ON
     SKIPPAD_KV_ANNEAL_START: 0.9
     SKIPPAD_KV_ANNEAL_STEPS: 20
     SKIPPAD_INCREMENTAL_INJECT: 1

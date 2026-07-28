@@ -9,7 +9,8 @@ import time
 # ──────────────────────────────────────────────────────────────────────────────
 # SLIPSTREAM env knobs — what the PAPER system actually uses. Classification tags:
 #   [★ADOPTED]   the paper "ours" config sets this (experiments/configs/methods.yaml)
-#   [⊘ABLATION]  a paper §Ablation method toggles this (wo_attn / wo_stream)
+#   [⊘ABLATION]  a paper ablation toggles this — wo_attn (Exp 5, "w/o integ" = ablating
+#                mid-decode context integration) / wo_stream (Exp 6 = ablating periodic injection)
 #   [✗DEV-ONLY]  exploratory option, env-gated + default-OFF, NOT adopted. Some were swept
 #                during development (e.g. KV_NORMALIZE, KV_ANNEAL_NORM, KV_D_FADE) but did NOT
 #                make the final config, and those sweeps are not in the paper.
@@ -48,7 +49,7 @@ _SKIPPAD_QR_EXTEND_GPRE = bool(os.environ.get("SKIPPAD_QR_EXTEND_GPRE"))
 # increase to 1.0 over N decode steps. Lets the model gradually absorb D'.
 # ANNEAL_START=0 disables (default). E.g. START=0.3, STEPS=20 → alpha goes
 # 0.3→1.0 over 20 steps. Combines with NORMALIZE (anneal the normalized KV).
-_SKIPPAD_KV_ANNEAL_START = float(os.environ.get("SKIPPAD_KV_ANNEAL_START", 0))  # [★ADOPTED=0.9 · ⊘ABLATION wo_attn sets 0]
+_SKIPPAD_KV_ANNEAL_START = float(os.environ.get("SKIPPAD_KV_ANNEAL_START", 0))  # [★ADOPTED=0.9 · ⊘ABLATION wo_attn ("w/o integ") sets 0]
 _SKIPPAD_KV_ANNEAL_STEPS = int(os.environ.get("SKIPPAD_KV_ANNEAL_STEPS", 20))  # [★ADOPTED=20]
 # QR-pre-anneal: defer the initial anneal blend (cache modification to α=0.9)
 # until AFTER Q reprefill runs. So QR sees unblended D' KV (α=1.0), and only

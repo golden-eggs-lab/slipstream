@@ -136,7 +136,7 @@ def is_flat(index) -> bool:
 
 
 def _timed_call(fn, *args):
-    """Run fn IN-THREAD and return (result, elapsed_ms). Exp4: pure retrieval
+    """Run fn IN-THREAD and return (result, elapsed_ms). Ablation: pure retrieval
     compute time, excluding asyncio event-loop interleaving with decode."""
     _t = time.perf_counter()
     r = fn(*args)
@@ -654,7 +654,7 @@ async def eval_example(
                 "SKIPPAD_STREAMING_INJECT_SCORE_DECAY", "0.0"))
             # [⊘ABLATION — the "periodic-injection" ablation: wo_stream = NO periodic injection
             #  (one blocking search at nprobe_high; D' injected once at the end). Default OFF.]
-            # Exp4 ablation: TRUE w/o streaming&chunk — one fresh blocking search at
+            # Ablation (w/o periodic injection): TRUE w/o streaming&chunk — one fresh blocking search at
             # nprobe_high (no resumable state / mid-flight return), single inject.
             # Switchable, default OFF. Routed through the APC-safe streaming-inject path.
             si_wo_streaming = bool(int(os.environ.get("SKIPPAD_WO_STREAMING", "0")))
@@ -666,7 +666,7 @@ async def eval_example(
                 "stop_reason":        None,  # 'stable_window' | 'nprobe_high'
                 "chunks_yielded":     0,
                 "stable_history_len": 0,
-                "retrieve_ms":        0.0,   # Exp4: pure FAISS D' search wall-time (active compute)
+                "retrieve_ms":        0.0,   # pure FAISS D' search wall-time (active compute)
                 "first_step_wall":    None,  # util: wall span of D' retrieval during decode
                 "last_step_wall":     None,
             }
@@ -767,7 +767,7 @@ async def eval_example(
                     si_diag["stable_history_len"] = len(history)
 
             async def docs_chunk_gen_single():
-                # TRUE w/o-streaming&chunk (Exp4): ONE fresh blocking retrieve_faiss at
+                # TRUE w/o-streaming&chunk (ablation): ONE fresh blocking retrieve_faiss at
                 # nprobe_high — no resumable state, no mid-flight return — yield full D'
                 # ONCE. APC-safe path (does not hang). Switchable, default OFF.
                 docs_high, _ms = await asyncio.to_thread(

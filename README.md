@@ -1,16 +1,17 @@
 # Slipstream — Pipelined Query Processing for RAG over Vector Databases
 
-Slipstream pipelines the two subsystems of a RAG request **within a single request**:
-a CPU **retrieval subsystem** (approximate-nearest-neighbor search over a vector index)
-and a GPU **generation subsystem** (a decoder-only LLM). Conventional RAG runs them
-serially — retrieve to completion, *then* generate — leaving each hardware resource idle
-for much of the request. Slipstream instead **overlaps** them: it makes one ANN search
-*resumable* so it can stream newly-found records while generation is in flight, and
-modifies the serving engine to **inject** those records into an in-flight decode without
-restarting inference. Retrieval and generation then run concurrently.
+**Slipstream overlaps retrieval and generation *within a single RAG request*.**
 
-Slipstream makes a fine-grained modification *inside* each subsystem (not just
-orchestration around them):
+- **Two subsystems.** CPU **retrieval** (approximate-nearest-neighbor search over a vector index)
+  and GPU **generation** (a decoder-only LLM).
+- **Problem.** Conventional RAG runs them serially — retrieve to completion, *then* generate — so
+  the CPU or the GPU sits idle for much of each request.
+- **Idea.** Make one ANN search *resumable* → retrieval **streams** newly-found records while
+  generation is in flight; modify the serving engine to **inject** them into an in-flight decode
+  with no re-prefill.
+- **Result.** Retrieval and generation run concurrently, cutting end-to-end latency.
+
+Slipstream modifies each subsystem from the inside:
 
 | Paper component | Where it lives in this release |
 |---|---|
@@ -50,14 +51,9 @@ slipstream-release/
         └── sensitivity/  ablation/                                       # README-only (drivers + config)
 ```
 
-**Why the two-directory split needs `env.sh`:** every script uses bare top-level imports
-(`import eval_common`) rather than package paths. The per-benchmark drivers in
-`experiments/` import the library in `slipstream/` by name, so both dirs must be on
-`PYTHONPATH`. `source env.sh` sets that up; figure scripts self-bootstrap their own dir.
-
 ---
 
-## The vLLM change, precisely
+## `vllm-slipstream` vs. upstream vLLM
 
 Slipstream's serving-engine change is **8 files, +2162 / −4 lines** over the upstream base
 (`vllm-slipstream/SLIPSTREAM_CHANGES/` has the full patch + changed-file summary). The substance:
@@ -104,7 +100,9 @@ for the stock engine.
    ```
    Rebuilding indexes from Milvus via `experiments/index_build/` additionally needs
    `pip install pymilvus` — not required to run the evals against a prebuilt FAISS index.
-3. **Put the code on `PYTHONPATH`** (`slipstream/` + `experiments/benchmarks/`):
+3. **Put the code on `PYTHONPATH`.** `slipstream/` and `experiments/benchmarks/` must both be
+   importable — modules reference each other by bare name (`import eval_common`), not by package
+   path. `source env.sh` sets this up:
    ```bash
    source env.sh
    ```
@@ -120,20 +118,25 @@ python experiments/benchmarks/eval_nq.py --help
 
 ## Experiments
 
-Each paper experiment maps to code as follows. Methods are selected via
+The paper's eleven experiments map to code as follows. Methods are selected via
 `experiments/configs/methods.yaml`; the matrix experiments run through `runners/run_exp.py`, the
 rest are standalone under `experiments/studies/` (see `experiments/README.md`).
 
-| Paper | Reproduce with |
+| Paper experiment | Reproduce with |
 |---|---|
-| **Exp 1** — main comparison (Fig. exp1-bars, agent-bars) | `runners/run_exp.py configs/main.yaml` → the `benchmarks/eval_*` drivers |
-| **Exp 2** — cross-index (Fig. exp2-bars) | `runners/run_exp.py configs/cross_index.yaml`; aggregate via `studies/cross-index/` |
-| **Exp 3** — PipeRAG comparison | `benchmarks/eval_piperag_{genq,hotpot}.py`; analysis in `studies/piperag/` |
-| **Exp 4** — ablation (chunk-cure + wo_attn) | `methods.yaml` `wo_stream` / `wo_attn` via `run_exp`; see `studies/ablation/` |
-| **Exp 5** — overhead (streaming == one-shot) | `studies/overhead/streaming_overhead.py` |
-| **Exp 6** — sensitivity (nprobe / K·K′ / batch) | `studies/sensitivity/sweep.sh` |
-| **Exp 7** — DB-size scaling | `studies/db-scaling/build_downsampled_corpus.py` + `run_exp` |
-| RoPE-shift justification (table) | `studies/rope-shift/rope_shift.py` |
+| **1** — Across LLMs (main comparison) | `run_exp.py configs/main.yaml` → the `benchmarks/eval_*` drivers |
+| **2** — Across index families | `run_exp.py configs/cross_index.yaml`; aggregate via `studies/cross-index/` |
+| **3** — Multi-round QA task | `benchmarks/eval_mtrag_stream.py` (methods `piperag` / `ours_stale`) |
+| **4** — Periodic-retrieval, generation-as-query | `benchmarks/eval_piperag_{genq,hotpot}.py`; analysis in `studies/piperag/` |
+| **5** — Ablating **mid-decode context integration** (`w/o integ`) | method `wo_attn` in `methods.yaml` via `run_exp`; see `studies/ablation/` |
+| **6** — Ablating **periodic injection** | method `wo_stream` in `methods.yaml` via `run_exp`; see `studies/ablation/` |
+| **7** — Streaming-retrieval overhead | `studies/overhead/streaming_overhead.py` |
+| **8** — Injection overhead | derived from the Experiment-1 runs (per-token decode timing) |
+| **9** — Padding-memory overhead | reported as a table; no separate script |
+| **10** — Sensitivity study | `studies/sensitivity/sweep.sh` |
+| **11** — Scaling with datastore size | `studies/db-scaling/build_downsampled_corpus.py` + `run_exp` |
+
+The RoPE-shift justification table (design §, not a numbered experiment) is `studies/rope-shift/rope_shift.py`.
 
 ## Caveats / what is NOT included
 - **No data, indexes, or results.** The corpora (`faiss_wiki`, `compactds`, ALCE, …), prebuilt ANN

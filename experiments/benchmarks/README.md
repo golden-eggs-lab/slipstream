@@ -10,7 +10,7 @@ them via different configs / CLI args.
 | `eval_nq.py` · `eval_triviaqa.py` · `eval_asqa.py` · `eval_hotpot_stream.py` · `eval_mtrag_stream.py` | Standard-RAG eval drivers (NQ · TriviaQA · ASQA · HotpotQA · MTRAG) |
 | `eval_agent.py` | Agentic eval driver (ReAct over HotpotQA-fullwiki) |
 | `eval_graphrag.py` | GraphRAG (KG2RAG) eval driver |
-| `eval_piperag_genq.py` · `eval_piperag_hotpot.py` | Exp3 gen-as-query drivers (RETRO / PipeRAG comparison) |
+| `eval_piperag_genq.py` · `eval_piperag_hotpot.py` | gen-as-query drivers (RETRO / PipeRAG comparison) |
 
 **Not eval drivers** (support the GraphRAG one):
 | File | Role |

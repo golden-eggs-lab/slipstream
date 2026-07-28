@@ -3,7 +3,7 @@
 
 A basic ReAct loop (Thought -> Action: Search[query] -> Observation -> ... -> Answer) whose only
 tool is RAG search over the wiki index. This is the "agent shell, RAG inside" workload — a
-non-linear, adaptive, multi-step version of Exp3's linear gen-as-query. STANDALONE: reuses the
+non-linear, adaptive, multi-step version of the linear gen-as-query task. STANDALONE: reuses the
 wiki index / retrieval / HotpotQA loader / metrics from the eval modules but touches no existing
 code path.
 
@@ -224,7 +224,7 @@ def main():
     # requests leak block state → 2nd request stalls at GPU 0% util). Must be set before engine spawn.
     os.environ.setdefault("SKIPPAD_INJECTION_AWARE_APC", "1")
     if args.method == "ours":
-        # canonical OURS injection env (Exp3/util OURSVARS) — the vLLM-side Branch-④ inject is gated
+        # canonical OURS injection env (gen-as-query / util OURSVARS) — the vLLM-side Branch-④ inject is gated
         # on SKIPPAD_INCREMENTAL_INJECT/STREAMING; missing them also stalls the QReprefill pipeline.
         for k, v in {"SKIPPAD_SHADOW_ATTEND_D": "1", "SKIPPAD_KV_ANNEAL_START": "0.9",
                      "SKIPPAD_KV_ANNEAL_STEPS": "20", "SKIPPAD_INCREMENTAL_INJECT": "1",

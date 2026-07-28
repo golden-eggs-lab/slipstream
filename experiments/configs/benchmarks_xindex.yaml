@@ -1,5 +1,5 @@
-# Exp B (cross-index): the 3 ablation benches on HNSW / Annoy / LSH.
-# IVF is exp1 (reuse ours/baseline/static; wo_stream from exp4) — NOT re-run here.
+# Cross-index study (Across index families): the 3 ablation benches on HNSW / Annoy / LSH.
+# IVF reuses the main run (ours/baseline/static; wo_stream from the ablation) — NOT re-run here.
 # All variants share the same corpus (doc_ids/texts); only the ANN structure differs.
 # Per-index low/high are the calibrated operating points from existing scripts:
 #   HNSW efSearch 32/256 · Annoy search_k 2000/20000 · LSH probes 4/16.

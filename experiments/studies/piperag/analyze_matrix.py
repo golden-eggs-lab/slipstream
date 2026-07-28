@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze the Exp3 FINAL matrix: results/exp3_final/apc{1,0}_run{1,2,3}/frontier_{ours,piperag}_{tag}.jsonl.
+"""Analyze the gen-as-query FINAL matrix: results/exp3_final/apc{1,0}_run{1,2,3}/frontier_{ours,piperag}_{tag}.jsonl.
 For each APC setting, report the ours-vs-true-PipeRAG frontier over 3 runs (mean+/-std):
   * Quality (substring EM)
   * E2E latency (genq_total_gen_ms)   -- decode-dominated; ours' inject overhead lands here

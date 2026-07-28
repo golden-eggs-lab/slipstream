@@ -18,7 +18,7 @@ experiments/
 One driver per benchmark; each runs the three methods (Small-context / Full-context / Slipstream):
 `eval_nq` `eval_triviaqa` `eval_asqa` `eval_hotpot_stream` `eval_mtrag_stream` (Standard RAG) ·
 `eval_agent` (ReAct) · `eval_graphrag` + `kg2rag_build_kg` + `kg2rag_retrieval` (GraphRAG/KG2RAG) ·
-`eval_piperag_genq` + `eval_piperag_hotpot` (Exp3 gen-as-query).
+`eval_piperag_genq` + `eval_piperag_hotpot` (gen-as-query).
 They form an import web (`eval_agent → eval_piperag_hotpot → eval_piperag_genq`,
 `eval_graphrag → kg2rag_retrieval`) so they stay in one directory; other experiments **reuse** them
 via different configs. **Output = per-query `.jsonl`** (one row per question).

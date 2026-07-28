@@ -1,5 +1,5 @@
 """
-Experiment 3: generation-as-query (RETRO / FLARE / PipeRAG-style) retrieval.
+Generation-as-query (RETRO / FLARE / PipeRAG-style) retrieval.
 
 RETRO / PipeRAG perform PERIODIC retrieval DURING a single long generation,
 using the generated-so-far as the retrieval query (generation-as-query). A
@@ -438,7 +438,7 @@ def print_summary(results: list[dict], method: str):
     tot  = mean([r.get("genq_total_gen_ms") for r in valid])
     ngen = mean([r.get("genq_num_generated") for r in valid])
 
-    print(f"\n=== ASQA Exp3 gen-as-query [{method}] "
+    print(f"\n=== ASQA gen-as-query [{method}] "
           f"({len(valid)}/{len(results)} valid) ===")
     print(f"  DR score : {dr:.3f}  (ROUGE-L={rl:.3f}, Disambig={dis:.3f})")
     print(f"  Recall@D : {r_d:.3f}  Recall@D+D': {r_dp:.3f}")
