@@ -37,7 +37,7 @@ slipstream-release/
 │   ├── annoy_streaming.py       # Annoy resumable streaming state
 │   ├── lsh_streaming.py         # LSH resumable multi-table streaming state
 │   ├── flat_streaming.py        # Flat/brute resumable partition scan
-│   ├── compactds_retrieval.py   # IVF-PQ (FAISS) retrieval + streaming_advance/top (shared IVF layer; name is historical)
+│   ├── ivf_retrieval.py         # IVF/FAISS retrieval: one-shot + resumable streaming (the shared retrieval layer)
 │   ├── eval_common.py           # THE shared harness: run_masked_pad_streaming_inject, [D][PAD][Q] split, periodic emission
 │   └── eval_short_qa_common.py  # shared EM/F1 + CoT-answer extraction
 └── experiments/            # PART 3 — reproduce the paper (see experiments/README)
@@ -139,7 +139,7 @@ rest are standalone under `experiments/studies/` (see `experiments/README.md`).
 The RoPE-shift justification table (design §, not a numbered experiment) is `studies/rope-shift/rope_shift.py`.
 
 ## Caveats / what is NOT included
-- **No data, indexes, or results.** The corpora (`faiss_wiki`, `compactds`, ALCE, …), prebuilt ANN
+- **No data, indexes, or results.** The corpora (`faiss_wiki`, ALCE, …), prebuilt ANN
   indexes, and result files (per-query `.jsonl` and the aggregated CSV/JSON) live outside this
   release — the paper reports the numbers. Shipped instead: the retrieval-budget configs under
   `experiments/configs/*.yaml` (the ground-truth experiment definitions). The figure/plot-generation

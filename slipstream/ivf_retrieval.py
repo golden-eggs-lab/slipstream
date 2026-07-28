@@ -1,167 +1,28 @@
-"""
-CompactDS-specific FAISS retrieval helpers.
+"""IVF / FAISS retrieval + streaming helpers — Slipstream's shared retrieval layer.
 
-CompactDS is a 1.5B-passage IVFPQ index over web-scale corpora (C4-DCLM,
-arXiv, Github, StackExchange, math, wiki). The index is 768-dim
-(contriever-msmarco encoded) — distinct from the 1024-dim bge-large
-indices used by ASQA/MTRAG/HotpotStream.
+Used by every Standard-RAG benchmark driver. Provides:
+  - retrieve_faiss(): one-shot IVF search (used by the baseline / static_seq methods)
+  - streaming_retrieve_init/advance/top/step(): the resumable, incremental-nprobe IVF
+    search that backs Slipstream's streaming retrieval (paper Section 4.1)
+  - streaming_retrieve_step_dynamic() + read_dynamic_k_env() / read_k_adaptive_env()
+    + apply_kadapt_truncation(): the dynamic-K / K-adaptive streaming stepping
 
-This module provides:
-  - load_compactds_index(): faiss IndexIVFPQ via MMAP
-  - load_compactds_encoder(): contriever-msmarco SentenceTransformer
-  - load_compactds_row_resolver(): callable row_id -> {"doc_id", "text"}
-  - retrieve_faiss(): one-shot search (used by baseline / static_seq)
-  - streaming_retrieve_init/step(): incremental nprobe search
-    (used by skippad's D + D' two-step pattern)
+The streaming helpers take an `index`, an `encoder`, and a `row_resolver` callable
+(row_id -> {"doc_id", "text"}), keeping them generic across the IVF-Flat wiki / MTRAG
+indices and any shard-based mapping.
 
-The streaming helpers are functionally identical to the ASQA versions in
-eval_asqa.py:140-183, with the only API change being a `row_resolver`
-callable replacing the (row_to_docid, text_map) pair to keep this
-generic for both wiki-flat and CompactDS shard-based mappings.
+(Module formerly named compactds_retrieval; the CompactDS-specific datastore loaders
+have been removed — they were used only by the reasoning-benchmark drivers that are
+not part of this release.)
 """
 from __future__ import annotations
 
-import json
 import os
-from functools import lru_cache
-from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Paths and constants
-# ─────────────────────────────────────────────────────────────────────────────
-
-REPO_ROOT = Path("/path/to/RAG")
-COMPACTDS_DIR = REPO_ROOT / "data" / "compactds"
-COMPACTDS_EMB_DIR = COMPACTDS_DIR / "embeddings" / "index_IVFPQ"
-COMPACTDS_INDEX = COMPACTDS_EMB_DIR / "index_IVFPQ.100000000.768.65536.64.faiss"
-COMPACTDS_FNAMES = COMPACTDS_EMB_DIR / "passage_filenames.npy"
-COMPACTDS_POSID = COMPACTDS_EMB_DIR / "passage_pos_id_array.npy"
-COMPACTDS_PASSAGES_DIR = COMPACTDS_DIR / "passages"
-COMPACTDS_SHARD_STARTS_CACHE = COMPACTDS_EMB_DIR / "shard_start_rows.npy"
-
-COMPACTDS_ENCODER_NAME = "facebook/contriever-msmarco"
-EXPECTED_DIM = 768
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Index + encoder loading
-# ─────────────────────────────────────────────────────────────────────────────
-
-def load_compactds_index(mmap: bool = True) -> faiss.Index:
-    """Load the assembled CompactDS IVFPQ index (124 GB on disk).
-
-    Uses faiss.IO_FLAG_MMAP by default — read_index returns in <1 s; the
-    OS pages in only the parts of the file actually accessed during
-    queries (centroids + scanned PQ codebook regions).
-    """
-    if not COMPACTDS_INDEX.exists():
-        raise FileNotFoundError(
-            f"CompactDS index not assembled at {COMPACTDS_INDEX}. "
-            "Run: cat <index_dir>/index_IVFPQ.*.faiss_?? > <index_dir>/index_IVFPQ.100000000.768.65536.64.faiss"
-        )
-    flags = faiss.IO_FLAG_MMAP if mmap else 0
-    idx = faiss.read_index(str(COMPACTDS_INDEX), flags)
-    if idx.d != EXPECTED_DIM:
-        raise RuntimeError(
-            f"CompactDS index dim {idx.d} != expected {EXPECTED_DIM}")
-    return idx
-
-
-def load_compactds_encoder() -> SentenceTransformer:
-    """Load contriever-msmarco encoder (768-dim, matches index)."""
-    enc = SentenceTransformer(COMPACTDS_ENCODER_NAME)
-    enc_dim = enc.get_sentence_embedding_dimension()
-    if enc_dim != EXPECTED_DIM:
-        raise RuntimeError(
-            f"contriever encoder dim {enc_dim} != expected {EXPECTED_DIM}")
-    return enc
-
-
-def assert_index_encoder_compatible(index: faiss.Index, encoder: SentenceTransformer) -> None:
-    """Fail fast if encoder dim doesn't match index dim. Catches the
-    bge-large × CompactDS-index swap mistake at script start."""
-    enc_d = encoder.get_sentence_embedding_dimension()
-    if index.d != enc_d:
-        raise RuntimeError(
-            f"Index/encoder dim mismatch: index.d={index.d}, encoder.d={enc_d}")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Row → (doc_id, text) resolver
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _build_shard_starts() -> np.ndarray:
-    """Compute shard_starts[i] = first row_id belonging to shard i.
-
-    passage_pos_id_array stores per-row byte offsets within the *current*
-    shard's jsonl. Within a shard offsets monotonically increase; at
-    shard boundaries the value drops. Boundaries are the indices where
-    `pos_id[i] < pos_id[i-1]`. Cached as a small .npy file.
-    """
-    if COMPACTDS_SHARD_STARTS_CACHE.exists():
-        return np.load(COMPACTDS_SHARD_STARTS_CACHE)
-    pos_id = np.load(COMPACTDS_POSID, mmap_mode="r")
-    diff = np.diff(pos_id)
-    drop_idx = np.where(diff < 0)[0] + 1  # row_ids where new shard starts
-    shard_starts = np.concatenate([[0], drop_idx]).astype(np.int64)
-    np.save(COMPACTDS_SHARD_STARTS_CACHE, shard_starts)
-    return shard_starts
-
-
-def load_compactds_row_resolver() -> Callable[[int], dict]:
-    """Build a row_id -> {"doc_id", "text"} resolver over the 1.5B-passage
-    sharded jsonl corpus. Lazy-opens passage shards; LRU-caches a small
-    number of file handles to avoid reopening per query.
-    """
-    fnames = np.load(COMPACTDS_FNAMES, allow_pickle=True)
-    pos_id = np.load(COMPACTDS_POSID, mmap_mode="r")
-    shard_starts = _build_shard_starts()
-    n_shards = len(fnames)
-    if len(shard_starts) != n_shards:
-        raise RuntimeError(
-            f"shard_starts ({len(shard_starts)}) != n_shards ({n_shards})")
-
-    @lru_cache(maxsize=4)
-    def _open_shard(shard_idx: int):
-        path = COMPACTDS_PASSAGES_DIR / str(fnames[shard_idx])
-        return open(path, "rb")
-
-    def resolve(row_id: int) -> dict:
-        if row_id < 0 or row_id >= len(pos_id):
-            return {"doc_id": str(row_id), "text": ""}
-        # Binary search: find largest shard_idx with shard_starts[shard_idx] <= row_id
-        shard_idx = int(np.searchsorted(shard_starts, row_id, side="right")) - 1
-        if shard_idx < 0:
-            shard_idx = 0
-        byte_off = int(pos_id[row_id])
-        f = _open_shard(shard_idx)
-        f.seek(byte_off)
-        line = f.readline()
-        if not line:
-            return {"doc_id": f"row_{row_id}", "text": ""}
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            return {"doc_id": f"row_{row_id}", "text": ""}
-        text = rec.get("raw") or rec.get("text") or rec.get("passage") or ""
-        # Use the FAISS row_id as the global doc_id. The JSONL "id" field is
-        # PER-SHARD local; multiple shards reuse the same id values. Using
-        # row_id here keeps doc_ids globally unique and consistent with
-        # FAISS index ordering.
-        doc_id = f"row_{row_id}"
-        return {"doc_id": doc_id, "text": text}
-
-    return resolve
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Retrieval helpers (one-shot + streaming)
-# ─────────────────────────────────────────────────────────────────────────────
 
 def retrieve_faiss(index, row_resolver, encoder, query: str,
                    top_k: int, nprobe: int,
@@ -512,47 +373,3 @@ def read_k_adaptive_env() -> Optional[dict]:
         "kp_min":     int(os.getenv("SKIPPAD_KADAPT_KP_MIN",     "0")),
         "gap_factor": float(os.getenv("SKIPPAD_KADAPT_GAP_FACTOR", "2.0")),
     }
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Convenience all-in-one loader
-# ─────────────────────────────────────────────────────────────────────────────
-
-def load_compactds_runtime(mmap: bool = True) -> tuple:
-    """Load index + encoder + row_resolver in one call. Returns
-    (index, encoder, row_resolver). Asserts dim compat at load time.
-    """
-    encoder = load_compactds_encoder()
-    index = load_compactds_index(mmap=mmap)
-    assert_index_encoder_compatible(index, encoder)
-    row_resolver = load_compactds_row_resolver()
-    return index, encoder, row_resolver
-
-
-if __name__ == "__main__":
-    # Smoke test
-    import time
-    t0 = time.perf_counter()
-    index, encoder, row_resolver = load_compactds_runtime()
-    print(f"Loaded in {time.perf_counter() - t0:.2f}s")
-    print(f"  index.d={index.d}, ntotal={index.ntotal:,}, nlist={index.nlist}")
-
-    t0 = time.perf_counter()
-    docs = retrieve_faiss(
-        index, row_resolver, encoder,
-        "What is the capital of France?", top_k=3, nprobe=8)
-    print(f"\nWarmup query (nprobe=8): {time.perf_counter() - t0:.2f}s")
-    for i, d in enumerate(docs):
-        snippet = d["text"][:120].replace("\n", " ")
-        print(f"  [{i}] doc_id={d['doc_id']} score={d['score']:.4f}")
-        print(f"      text: {snippet}…")
-
-    t0 = time.perf_counter()
-    docs2 = retrieve_faiss(
-        index, row_resolver, encoder,
-        "Quantum entanglement experiments", top_k=3, nprobe=64)
-    print(f"\nDeeper query (nprobe=64): {time.perf_counter() - t0:.2f}s")
-    for i, d in enumerate(docs2):
-        snippet = d["text"][:120].replace("\n", " ")
-        print(f"  [{i}] doc_id={d['doc_id']} score={d['score']:.4f}")
-        print(f"      text: {snippet}…")

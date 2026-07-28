@@ -103,11 +103,6 @@ def drop_pagecache(bench_cfg: dict) -> None:
         path_abs = REPO_ROOT / path
         if path_abs.exists() and path_abs.is_file():
             candidates.append(path_abs)
-    # Also drop CompactDS index if bench is gpqa/mmlupro (no explicit index in yaml)
-    compactds = (REPO_ROOT / "data/compactds/embeddings/index_IVFPQ"
-                 / "index_IVFPQ.100000000.768.65536.64.faiss")
-    if not candidates and compactds.exists():
-        candidates.append(compactds)
 
     dropped = []
     for p in candidates:

@@ -12,7 +12,7 @@ structures per family (traversal state · scored-candidate cache · running top-
 
 | Module | Family | Budget knob | Traversal state / scored cache |
 |---|---|---|---|
-| `compactds_retrieval.py` | IVF-PQ (FAISS) | `nprobe` | ordered cluster list + `last_nprobe` cursor; candidate heap `best` |
+| `ivf_retrieval.py` | IVF-PQ (FAISS) | `nprobe` | ordered cluster list + `last_nprobe` cursor; candidate heap `best` |
 | `hnsw_streaming.py` | HNSW graph | `efSearch` | `frontier` min-heap + `visited` set; `pool` (candidate+result queues) |
 | `annoy_walk.py` | Annoy trees | `search_k` | persistent priority queue `h` over tree nodes + `scored` set; `best` |
 | `annoy_streaming.py` | Annoy (lib) | `search_k` | resumable re-rank over library search |
@@ -29,7 +29,7 @@ views; `annoy/lsh/flat_streaming` reuse `open_hnsw_with_views` from it.
   layout), the **periodic emission cadence** (`§4.3`, one `D'` per `Δb`), metrics, and a
   resumable JSONL writer.
 - **`eval_short_qa_common.py`** — shared EM / token-F1 + CoT-answer extraction for the short-QA
-  benchmarks (NQ / TriviaQA / TopiOCQA / MTRAG).
+  benchmarks (NQ / TriviaQA / MTRAG).
 
 The actual KV-injection kernels live in `../vllm/` (`v1/kv_injection.py`,
 `v1/worker/gpu_model_runner.py`); this directory is the CPU-side + client half.

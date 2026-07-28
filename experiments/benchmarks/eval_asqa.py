@@ -519,7 +519,7 @@ async def eval_example(
             _timed_call, streaming_retrieve_init, index, encoder, question)
 
         # K-adaptive (Track 2 #4a): score-truncate D and D' instead of fixed K/Kp
-        from compactds_retrieval import read_k_adaptive_env, apply_kadapt_truncation
+        from ivf_retrieval import read_k_adaptive_env, apply_kadapt_truncation
         kadapt_cfg = read_k_adaptive_env()
 
         # Step 1: D
@@ -597,7 +597,7 @@ async def eval_example(
                     current_np = next_np
                 # If loop completed without truncation, docs_merged is from final chunk
             elif dynamic_k_cfg is not None:
-                from compactds_retrieval import streaming_retrieve_step_dynamic
+                from ivf_retrieval import streaming_retrieve_step_dynamic
                 def _step(s, np_, k_):
                     return streaming_retrieve_step(
                         index, row_to_docid, text_map, s, np_, k_)
@@ -1009,7 +1009,7 @@ def main():
                 f"_np{args.nprobe_low}_{args.nprobe_high}.json")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-    from compactds_retrieval import read_dynamic_k_env
+    from ivf_retrieval import read_dynamic_k_env
     dynamic_k_cfg = read_dynamic_k_env()
     if dynamic_k_cfg is not None:
         print(f"  Dynamic-K enabled: {dynamic_k_cfg}")

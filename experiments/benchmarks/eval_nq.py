@@ -447,7 +447,7 @@ async def eval_example(
 
     elif method == "skippad":
         # TRUE STREAMING: one centroid precompute, two incremental steps
-        from compactds_retrieval import read_k_adaptive_env, apply_kadapt_truncation
+        from ivf_retrieval import read_k_adaptive_env, apply_kadapt_truncation
         kadapt_cfg = read_k_adaptive_env()
 
         # Ablation: SKIPPAD_PREFETCH_DP=1 — sync-prefetch full D' BEFORE t_user.
@@ -521,7 +521,7 @@ async def eval_example(
                         state, next_np, top_k + top_k_dp)
                     current_np = next_np
             elif dynamic_k_cfg is not None:
-                from compactds_retrieval import streaming_retrieve_step_dynamic
+                from ivf_retrieval import streaming_retrieve_step_dynamic
                 def _step(s, np_, k_):
                     return streaming_retrieve_step(
                         index, row_to_docid, text_map, s, np_, k_)
@@ -874,7 +874,7 @@ def main():
     # CoT split_fn (NQ-open factoids — extend decode length for Branch ④)
     cot_split_fn = make_cot_split_fn()
 
-    from compactds_retrieval import read_dynamic_k_env
+    from ivf_retrieval import read_dynamic_k_env
     dynamic_k_cfg = read_dynamic_k_env()
     if dynamic_k_cfg is not None:
         print(f"  Dynamic-K enabled: {dynamic_k_cfg}")

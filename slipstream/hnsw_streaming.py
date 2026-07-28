@@ -5,8 +5,8 @@ Mirrors the IVF streaming pattern:
   HNSW: state advances by expanding more graph nodes (= walking more branches)
 
 State persistence:
-  - frontier  : min-heap of (dist, node_id) —待 explore 边界
-  - visited   : set of node_id — 已 evaluate 过
+  - frontier  : min-heap of (dist, node_id) — the to-explore boundary
+  - visited   : set of node_id — already evaluated
   - topk_pool : bounded heap of top-K candidates so far
   - hops_done : counter
 
