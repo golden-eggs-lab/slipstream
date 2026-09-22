@@ -213,6 +213,36 @@ class EngineCore:
         # Consumed in step() by attaching to scheduler_output.
         self._pending_q_reprefill_slot_copies: list[tuple[list[int], list[int]]] = []
 
+        # [★ADOPTED — the paper "ours" config sets this to 1
+        #  (experiments/configs/methods.yaml), as do all other methods.
+        #  It is a SAFETY mechanism, not a speedup: because each request is
+        #  tagged with a cache_salt derived from its own (D-set, query), every
+        #  cross-request lookup misses, so prefix caching yields no hits either
+        #  way. What this flag buys is that the prefix-cache bookkeeping, which
+        #  runs regardless, stays consistent with mid-decode KV injection.]
+        # Injection-aware APC: when ON, deregister main's PAD slots from the
+        # prefix-cache registry after D' KV is remapped into them. This
+        # prevents future requests from falsely hitting the stale [pad]*N-based
+        # hash entries (which point to blocks now containing D' KV instead of
+        # pad-text KV). Text-only prefix caching for the [sys][D] portion is
+        # unaffected and behaves identically to vanilla vLLM prefix caching.
+        # Default OFF = bit-identical to upstream behavior.
+        self._injection_aware_apc = bool(int(
+            os.environ.get("SKIPPAD_INJECTION_AWARE_APC", "0")))
+
+        # Track main_req_ids that have received at least one D' inject. We
+        # repeatedly uncache their PAD slots every step until the main request
+        # finishes. Why every step (not just once at remap):
+        #   - _maybe_auto_remap fires BEFORE update_from_output (which is where
+        #     cache_full_blocks runs). If a uncache hits block_hash=None, the
+        #     subsequent cache_full_blocks in the SAME step re-caches the block
+        #     with stale hash, leaving a stale entry. Running uncache repeatedly
+        #     across steps eventually catches the post-cache window.
+        #   - Idempotent: blocks already uncached are no-op.
+        # Populated in _maybe_auto_remap, drained in step() after
+        # update_from_output, cleared in abort_requests / on request finish.
+        self._inject_aware_pending: dict[str, int] = {}
+
     def _initialize_kv_caches(
             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
         start = time.time()
@@ -311,6 +341,19 @@ class EngineCore:
                 "(pad_blocks=%d)",
                 request.request_id, main_req_id, pad_blocks)
 
+        # Injection-aware APC: a SkipPAD MAIN request reserves PAD slots that
+        # will receive D' KV later. Register it here (at add_request time) so
+        # we uncache its PAD slots every step regardless of whether any D'
+        # shadow eventually fires. Without this early registration, a main
+        # that completes before its docs_chunk_gen yields any chunks (warmup,
+        # short-decode, cancelled-on-max-tokens) leaves stale [pad]*N cache
+        # entries that contaminate future cross-request lookups.
+        if (self._injection_aware_apc and extra
+                and "_kv_d_prime_num_blocks" in extra
+                and int(extra.get("_kv_d_prime_num_blocks", 0)) > 0):
+            main_pad_blocks = int(extra.get("_kv_d_prime_start_block", 0))
+            self._inject_aware_pending[request.request_id] = main_pad_blocks
+
         if extra and "_kv_q_reprefill_main_req_id" in extra:
             self._q_reprefill_map[request.request_id] = {
                 "main_req_id":        str(extra["_kv_q_reprefill_main_req_id"]),
@@ -408,6 +451,20 @@ class EngineCore:
             self._maybe_finalize_q_reprefill(model_output)
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output)  # type: ignore
+
+        # Injection-aware APC: drain pending uncache requests AFTER
+        # update_from_output (which is where cache_full_blocks runs). One
+        # in-step call from _maybe_auto_remap is not enough — cache_full_blocks
+        # may re-cache blocks that had block_hash=None at remap time. Re-run
+        # uncache here for any tracked main req. Drop entries whose request
+        # is gone (request finished + freed).
+        if self._injection_aware_apc and self._inject_aware_pending:
+            for mid in list(self._inject_aware_pending.keys()):
+                if mid not in self.scheduler.requests:
+                    self._inject_aware_pending.pop(mid, None)
+                    continue
+                self._uncache_inject_blocks(
+                    mid, self._inject_aware_pending[mid])
 
         return (engine_core_outputs,
                 scheduler_output.total_num_scheduled_tokens > 0)
@@ -647,11 +704,79 @@ class EngineCore:
                 d_prime_id)
             src_block_ids = list(all_block_ids[0])[pad_blocks:]
             self._pending_block_remaps.append((main_req_id, src_block_ids))
+            if self._injection_aware_apc:
+                # Register for repeated post-update_from_output uncache. One
+                # call here is insufficient because cache_full_blocks runs in
+                # update_from_output AFTER this hook, re-caching any blocks
+                # whose hash was None when we tried to uncache.
+                self._inject_aware_pending[main_req_id] = pad_blocks
+                self._uncache_inject_blocks(main_req_id, pad_blocks)
             self._d_prime_auto_remap.pop(d_prime_id)
             logger.info(
                 "[KV remap] Auto-remap: D' %s → main %s (%d blocks, "
                 "%d pad blocks skipped)",
                 d_prime_id, main_req_id, len(src_block_ids), pad_blocks)
+
+    def _uncache_inject_blocks(self, main_req_id: str,
+                               pad_blocks: int) -> None:
+        """Injection-aware APC: deregister main's PAD slots from prefix cache.
+
+        PAD slots are cached during main's prefill with hash
+        sha256(parent, [pad]*N, salt) — but our remap then overwrites their
+        KV with D' content. The stored hash thus claims "this block contains
+        [pad]*N text" while the actual KV is D'_<docs>. Future requests with
+        the same [pad]*N prefix would falsely hit these stale entries and
+        reuse the wrong KV.
+
+        Fix: after each remap, pop the inject blocks' entries from the
+        cached_block_hash_to_block registry and clear their block_hash. The
+        blocks remain physically allocated and serve THIS request correctly;
+        they just become invisible to future prefix-cache lookups. Text-only
+        [sys][D] prefix caching is unaffected.
+
+        Idempotent: re-entering on already-uncached blocks is a no-op.
+        Only called when SKIPPAD_INJECTION_AWARE_APC=1.
+
+        Args:
+            main_req_id: The main request receiving D' KV.
+            pad_blocks: Number of ctx blocks BEFORE the PAD region in main's
+                block layout. PAD slots span [pad_blocks .. pad_blocks +
+                max_d_prime).
+        """
+        try:
+            blocks = self.scheduler.kv_cache_manager.get_blocks(main_req_id)
+        except Exception:
+            return
+        if not blocks.blocks:
+            return
+        # Determine PAD region end. max_d_prime is stored in main's
+        # SamplingParams.extra_args["_kv_d_prime_num_blocks"].
+        max_d_prime = 0
+        main_req = self.scheduler.requests.get(main_req_id)
+        if main_req is not None and main_req.sampling_params is not None:
+            extra = getattr(main_req.sampling_params, "extra_args", None) or {}
+            max_d_prime = int(extra.get("_kv_d_prime_num_blocks", 0))
+        if max_d_prime <= 0:
+            return
+        block_pool = self.scheduler.kv_cache_manager.block_pool
+        n_had_hash = 0
+        n_evicted = 0
+        n_none = 0
+        for group_blocks in blocks.blocks:
+            end = min(pad_blocks + max_d_prime, len(group_blocks))
+            for blk in group_blocks[pad_blocks:end]:
+                if blk.block_hash is None:
+                    n_none += 1
+                else:
+                    n_had_hash += 1
+                    if block_pool._maybe_evict_cached_block(blk):
+                        n_evicted += 1
+        if os.environ.get("SKIPPAD_DEBUG_APC", "0") == "1":
+            logger.info(
+                "[APC] uncache main=%s pad_range=[%d:%d) total=%d evicted=%d "
+                "had_hash=%d none=%d",
+                main_req_id, pad_blocks, pad_blocks + max_d_prime,
+                max_d_prime, n_evicted, n_had_hash, n_none)
 
     def _maybe_finalize_q_reprefill(self, model_output) -> None:
         """Queue token-level KV slot copies for Q_reprefill jobs finishing this step.

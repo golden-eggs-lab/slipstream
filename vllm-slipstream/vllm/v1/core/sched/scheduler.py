@@ -470,8 +470,15 @@ class Scheduler(SchedulerInterface):
                                      None) or {}) if request.sampling_params \
                         else {}
                     _sp_start_w = _sp_w.get('_kv_skip_pad_start')
-                    # Save full token count for allocation.
-                    _alloc_new_tokens = num_new_tokens
+                    # Allocate blocks for FULL sequence (not capped by
+                    # token_budget) so all PAD block slots exist for D'
+                    # injection.  num_new_tokens may be smaller due to
+                    # chunked prefill, but blocks must cover D+PAD+Q.
+                    if _sp_start_w is not None:
+                        _alloc_new_tokens = (request.num_tokens
+                                             - num_computed_tokens)
+                    else:
+                        _alloc_new_tokens = num_new_tokens
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:

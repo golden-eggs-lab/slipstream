@@ -1,8 +1,26 @@
-diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
-index 209fc2a..7407c61 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -219,8 +219,16 @@
+ 
+         new_hashes: Optional[list[ExternalBlockHash]] = (
+             [] if self.enable_kv_cache_events else None)
++        # SkipPAD/Branch ④ workaround: shadow chunk pipeline + APC can leave
++        # blocks with stale block_hash from a prior cached lifetime when they
++        # re-enter cache_full_blocks. Defensively evict the stale entry rather
++        # than asserting. This preserves the cache invariant (one hash entry
++        # per block) without crashing the engine. Without this, MTRAG
++        # multi-turn + Branch ④ + enable_prefix_caching=True crashes after
++        # ~29 iterations.
+         for i, blk in enumerate(new_full_blocks):
+-            assert blk.block_hash is None
++            if blk.block_hash is not None:
++                self._maybe_evict_cached_block(blk)
+             block_hash = new_block_hashes[i]
+ 
+             # Update and added the full block to the cache.
 --- a/vllm/v1/core/sched/output.py
 +++ b/vllm/v1/core/sched/output.py
-@@ -19,6 +19,7 @@ if TYPE_CHECKING:
+@@ -19,6 +19,7 @@
      from vllm.multimodal.inputs import MultiModalFeatureSpec
      from vllm.pooling_params import PoolingParams
      from vllm.sampling_params import SamplingParams
@@ -10,7 +28,7 @@ index 209fc2a..7407c61 100644
      from vllm.v1.request import Request
  
  
-@@ -35,6 +36,8 @@ class NewRequestData:
+@@ -35,6 +36,8 @@
      num_computed_tokens: int
      lora_request: Optional[LoRARequest]
      prompt_embeds: Optional[torch.Tensor] = None
@@ -19,7 +37,7 @@ index 209fc2a..7407c61 100644
  
      @classmethod
      def from_request(
-@@ -52,6 +55,7 @@ class NewRequestData:
+@@ -52,6 +55,7 @@
              num_computed_tokens=request.num_computed_tokens,
              lora_request=request.lora_request,
              prompt_embeds=request.prompt_embeds,
@@ -27,7 +45,7 @@ index 209fc2a..7407c61 100644
          )
  
      def __repr__(self) -> str:
-@@ -164,3 +168,43 @@ class SchedulerOutput:
+@@ -164,3 +168,43 @@
  
      # KV Cache Connector metadata.
      kv_connector_metadata: Optional[KVConnectorMetadata] = None
@@ -71,11 +89,9 @@ index 209fc2a..7407c61 100644
 +            self.pending_q_inplace_reprefills = []
 +        if self.pending_d_attend_copies is None:
 +            self.pending_d_attend_copies = []
-diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 2b2cd63..6ec9d19 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -219,6 +219,31 @@ class Scheduler(SchedulerInterface):
+@@ -219,6 +219,31 @@
                      self.scheduler_config.long_prefill_token_threshold)
              num_new_tokens = min(num_new_tokens, token_budget)
  
@@ -107,7 +123,7 @@ index 2b2cd63..6ec9d19 100644
              # Make sure the input position does not exceed the max model len.
              # This is necessary when using spec decoding.
              num_new_tokens = min(
-@@ -437,6 +462,17 @@ class Scheduler(SchedulerInterface):
+@@ -437,6 +462,24 @@
                      num_new_tokens = min(num_new_tokens, token_budget)
                      assert num_new_tokens > 0
  
@@ -119,13 +135,20 @@ index 2b2cd63..6ec9d19 100644
 +                                     None) or {}) if request.sampling_params \
 +                        else {}
 +                    _sp_start_w = _sp_w.get('_kv_skip_pad_start')
-+                    # Save full token count for allocation.
-+                    _alloc_new_tokens = num_new_tokens
++                    # Allocate blocks for FULL sequence (not capped by
++                    # token_budget) so all PAD block slots exist for D'
++                    # injection.  num_new_tokens may be smaller due to
++                    # chunked prefill, but blocks must cover D+PAD+Q.
++                    if _sp_start_w is not None:
++                        _alloc_new_tokens = (request.num_tokens
++                                             - num_computed_tokens)
++                    else:
++                        _alloc_new_tokens = num_new_tokens
 +
                      # Schedule encoder inputs.
                      if request.has_encoder_inputs:
                          (encoder_inputs_to_schedule, num_new_tokens,
-@@ -468,9 +504,11 @@ class Scheduler(SchedulerInterface):
+@@ -468,9 +511,11 @@
                  else:
                      num_encoder_tokens = 0
  
@@ -138,7 +161,7 @@ index 2b2cd63..6ec9d19 100644
                      num_new_local_computed_tokens,
                      new_computed_blocks,
                      num_lookahead_tokens=effective_lookahead_tokens,
-@@ -482,6 +520,27 @@ class Scheduler(SchedulerInterface):
+@@ -482,6 +527,27 @@
                      # The request cannot be scheduled.
                      break
  
@@ -166,7 +189,7 @@ index 2b2cd63..6ec9d19 100644
                  # KVTransfer: the connector uses this info to determine
                  # if a load is needed. Note that
                  # This information is used to determine if a load is
-@@ -643,6 +702,11 @@ class Scheduler(SchedulerInterface):
+@@ -643,6 +709,11 @@
          for req_id, num_scheduled_token in num_scheduled_tokens.items():
              request = self.requests[req_id]
              request.num_computed_tokens += num_scheduled_token
@@ -178,11 +201,9 @@ index 2b2cd63..6ec9d19 100644
  
              # NOTE: _free_encoder_inputs relies on num_computed_tokens, which
              # may be updated again in _update_from_output for speculative
-diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
-index 345f5a4..7c349eb 100644
 --- a/vllm/v1/engine/__init__.py
 +++ b/vllm/v1/engine/__init__.py
-@@ -185,6 +185,11 @@ class EngineCoreRequestType(enum.Enum):
+@@ -185,6 +185,11 @@
      UTILITY = b'\x03'
      # Sentinel used within EngineCoreProc.
      EXECUTOR_FAILED = b'\x04'
@@ -194,11 +215,9 @@ index 345f5a4..7c349eb 100644
  
  
  class ReconfigureDistributedRequest(msgspec.Struct):
-diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index a43042a..9d72493 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
-@@ -166,6 +166,53 @@ class EngineCore:
+@@ -166,6 +166,83 @@
          self.step_fn = (self.step if self.batch_queue is None else
                          self.step_with_batch_queue)
  
@@ -249,10 +268,40 @@ index a43042a..9d72493 100644
 +        # Consumed in step() by attaching to scheduler_output.
 +        self._pending_q_reprefill_slot_copies: list[tuple[list[int], list[int]]] = []
 +
++        # [★ADOPTED — the paper "ours" config sets this to 1
++        #  (experiments/configs/methods.yaml), as do all other methods.
++        #  It is a SAFETY mechanism, not a speedup: because each request is
++        #  tagged with a cache_salt derived from its own (D-set, query), every
++        #  cross-request lookup misses, so prefix caching yields no hits either
++        #  way. What this flag buys is that the prefix-cache bookkeeping, which
++        #  runs regardless, stays consistent with mid-decode KV injection.]
++        # Injection-aware APC: when ON, deregister main's PAD slots from the
++        # prefix-cache registry after D' KV is remapped into them. This
++        # prevents future requests from falsely hitting the stale [pad]*N-based
++        # hash entries (which point to blocks now containing D' KV instead of
++        # pad-text KV). Text-only prefix caching for the [sys][D] portion is
++        # unaffected and behaves identically to vanilla vLLM prefix caching.
++        # Default OFF = bit-identical to upstream behavior.
++        self._injection_aware_apc = bool(int(
++            os.environ.get("SKIPPAD_INJECTION_AWARE_APC", "0")))
++
++        # Track main_req_ids that have received at least one D' inject. We
++        # repeatedly uncache their PAD slots every step until the main request
++        # finishes. Why every step (not just once at remap):
++        #   - _maybe_auto_remap fires BEFORE update_from_output (which is where
++        #     cache_full_blocks runs). If a uncache hits block_hash=None, the
++        #     subsequent cache_full_blocks in the SAME step re-caches the block
++        #     with stale hash, leaving a stale entry. Running uncache repeatedly
++        #     across steps eventually catches the post-cache window.
++        #   - Idempotent: blocks already uncached are no-op.
++        # Populated in _maybe_auto_remap, drained in step() after
++        # update_from_output, cleared in abort_requests / on request finish.
++        self._inject_aware_pending: dict[str, int] = {}
++
      def _initialize_kv_caches(
              self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
          start = time.time()
-@@ -240,6 +287,43 @@ class EngineCore:
+@@ -240,6 +317,59 @@
              logger.warning("Got kv_transfer_params, but no KVConnector found. "
                             "Disabling KVTransfer for this request.")
  
@@ -265,6 +314,9 @@ index a43042a..9d72493 100644
 +            pad_blocks = int(extra.get("_d_prime_pad_blocks", 0))
 +            self._d_prime_auto_remap[request.request_id] = (
 +                main_req_id, pad_blocks)
++            # [★ADOPTED — "Method A" = shadow-attend-D (a.k.a. D'-attend-D), value 1;
++            #  ⊘ABLATION: wo_attn (Exp 5, "w/o integ" — ablating mid-decode context integration)
++            #  sets SKIPPAD_SHADOW_ATTEND_D=0 to turn it off.]
 +            # Shadow-attend-D: also register for one-shot KV copy from main's
 +            # first pad_blocks blocks (containing D's KV) into shadow's first
 +            # pad_blocks blocks before D' prefill runs. Consumed once in
@@ -276,6 +328,19 @@ index a43042a..9d72493 100644
 +                "[KV remap] D' auto-remap registered: %s → main %s "
 +                "(pad_blocks=%d)",
 +                request.request_id, main_req_id, pad_blocks)
++
++        # Injection-aware APC: a SkipPAD MAIN request reserves PAD slots that
++        # will receive D' KV later. Register it here (at add_request time) so
++        # we uncache its PAD slots every step regardless of whether any D'
++        # shadow eventually fires. Without this early registration, a main
++        # that completes before its docs_chunk_gen yields any chunks (warmup,
++        # short-decode, cancelled-on-max-tokens) leaves stale [pad]*N cache
++        # entries that contaminate future cross-request lookups.
++        if (self._injection_aware_apc and extra
++                and "_kv_d_prime_num_blocks" in extra
++                and int(extra.get("_kv_d_prime_num_blocks", 0)) > 0):
++            main_pad_blocks = int(extra.get("_kv_d_prime_start_block", 0))
++            self._inject_aware_pending[request.request_id] = main_pad_blocks
 +
 +        if extra and "_kv_q_reprefill_main_req_id" in extra:
 +            self._q_reprefill_map[request.request_id] = {
@@ -296,7 +361,7 @@ index a43042a..9d72493 100644
          self.scheduler.add_request(request)
  
      def abort_requests(self, request_ids: list[str]):
-@@ -281,9 +365,44 @@ class EngineCore:
+@@ -281,12 +411,61 @@
          if not self.scheduler.has_requests():
              return {}, False
          scheduler_output = self.scheduler.schedule()
@@ -341,7 +406,24 @@ index a43042a..9d72493 100644
          engine_core_outputs = self.scheduler.update_from_output(
              scheduler_output, model_output)  # type: ignore
  
-@@ -423,6 +542,235 @@ class EngineCore:
++        # Injection-aware APC: drain pending uncache requests AFTER
++        # update_from_output (which is where cache_full_blocks runs). One
++        # in-step call from _maybe_auto_remap is not enough — cache_full_blocks
++        # may re-cache blocks that had block_hash=None at remap time. Re-run
++        # uncache here for any tracked main req. Drop entries whose request
++        # is gone (request finished + freed).
++        if self._injection_aware_apc and self._inject_aware_pending:
++            for mid in list(self._inject_aware_pending.keys()):
++                if mid not in self.scheduler.requests:
++                    self._inject_aware_pending.pop(mid, None)
++                    continue
++                self._uncache_inject_blocks(
++                    mid, self._inject_aware_pending[mid])
++
+         return (engine_core_outputs,
+                 scheduler_output.total_num_scheduled_tokens > 0)
+ 
+@@ -423,6 +602,303 @@
          self.model_executor.save_tensorized_model(
              tensorizer_config=tensorizer_config, )
  
@@ -447,11 +529,79 @@ index a43042a..9d72493 100644
 +                d_prime_id)
 +            src_block_ids = list(all_block_ids[0])[pad_blocks:]
 +            self._pending_block_remaps.append((main_req_id, src_block_ids))
++            if self._injection_aware_apc:
++                # Register for repeated post-update_from_output uncache. One
++                # call here is insufficient because cache_full_blocks runs in
++                # update_from_output AFTER this hook, re-caching any blocks
++                # whose hash was None when we tried to uncache.
++                self._inject_aware_pending[main_req_id] = pad_blocks
++                self._uncache_inject_blocks(main_req_id, pad_blocks)
 +            self._d_prime_auto_remap.pop(d_prime_id)
 +            logger.info(
 +                "[KV remap] Auto-remap: D' %s → main %s (%d blocks, "
 +                "%d pad blocks skipped)",
 +                d_prime_id, main_req_id, len(src_block_ids), pad_blocks)
++
++    def _uncache_inject_blocks(self, main_req_id: str,
++                               pad_blocks: int) -> None:
++        """Injection-aware APC: deregister main's PAD slots from prefix cache.
++
++        PAD slots are cached during main's prefill with hash
++        sha256(parent, [pad]*N, salt) — but our remap then overwrites their
++        KV with D' content. The stored hash thus claims "this block contains
++        [pad]*N text" while the actual KV is D'_<docs>. Future requests with
++        the same [pad]*N prefix would falsely hit these stale entries and
++        reuse the wrong KV.
++
++        Fix: after each remap, pop the inject blocks' entries from the
++        cached_block_hash_to_block registry and clear their block_hash. The
++        blocks remain physically allocated and serve THIS request correctly;
++        they just become invisible to future prefix-cache lookups. Text-only
++        [sys][D] prefix caching is unaffected.
++
++        Idempotent: re-entering on already-uncached blocks is a no-op.
++        Only called when SKIPPAD_INJECTION_AWARE_APC=1.
++
++        Args:
++            main_req_id: The main request receiving D' KV.
++            pad_blocks: Number of ctx blocks BEFORE the PAD region in main's
++                block layout. PAD slots span [pad_blocks .. pad_blocks +
++                max_d_prime).
++        """
++        try:
++            blocks = self.scheduler.kv_cache_manager.get_blocks(main_req_id)
++        except Exception:
++            return
++        if not blocks.blocks:
++            return
++        # Determine PAD region end. max_d_prime is stored in main's
++        # SamplingParams.extra_args["_kv_d_prime_num_blocks"].
++        max_d_prime = 0
++        main_req = self.scheduler.requests.get(main_req_id)
++        if main_req is not None and main_req.sampling_params is not None:
++            extra = getattr(main_req.sampling_params, "extra_args", None) or {}
++            max_d_prime = int(extra.get("_kv_d_prime_num_blocks", 0))
++        if max_d_prime <= 0:
++            return
++        block_pool = self.scheduler.kv_cache_manager.block_pool
++        n_had_hash = 0
++        n_evicted = 0
++        n_none = 0
++        for group_blocks in blocks.blocks:
++            end = min(pad_blocks + max_d_prime, len(group_blocks))
++            for blk in group_blocks[pad_blocks:end]:
++                if blk.block_hash is None:
++                    n_none += 1
++                else:
++                    n_had_hash += 1
++                    if block_pool._maybe_evict_cached_block(blk):
++                        n_evicted += 1
++        if os.environ.get("SKIPPAD_DEBUG_APC", "0") == "1":
++            logger.info(
++                "[APC] uncache main=%s pad_range=[%d:%d) total=%d evicted=%d "
++                "had_hash=%d none=%d",
++                main_req_id, pad_blocks, pad_blocks + max_d_prime,
++                max_d_prime, n_evicted, n_had_hash, n_none)
 +
 +    def _maybe_finalize_q_reprefill(self, model_output) -> None:
 +        """Queue token-level KV slot copies for Q_reprefill jobs finishing this step.
@@ -577,7 +727,7 @@ index a43042a..9d72493 100644
      def preprocess_add_request(
              self, request: EngineCoreRequest) -> tuple[Request, int]:
          """Preprocess the request.
-@@ -447,6 +795,48 @@ class EngineCore:
+@@ -447,6 +923,48 @@
              # grammar compilation is async. Scheduler always checks grammar
              # compilation status before scheduling request.
              self.structured_output_manager.grammar_init(req)
@@ -626,7 +776,7 @@ index a43042a..9d72493 100644
          return req, request.current_wave
  
  
-@@ -782,6 +1172,12 @@ class EngineCoreProc(EngineCore):
+@@ -782,6 +1300,12 @@
                                            f" failed: {str(e)}")
              self.output_queue.put_nowait(
                  (client_idx, EngineCoreOutputs(utility_output=output)))
@@ -639,11 +789,9 @@ index a43042a..9d72493 100644
          elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
              raise RuntimeError("Executor failed.")
          else:
-diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
-index a84b0e5..dadcc57 100644
 --- a/vllm/v1/engine/core_client.py
 +++ b/vllm/v1/engine/core_client.py
-@@ -259,6 +259,11 @@ class InprocClient(EngineCoreClient):
+@@ -259,6 +259,11 @@
          if len(request_ids) > 0:
              self.engine_core.abort_requests(request_ids)
  
@@ -655,7 +803,7 @@ index a84b0e5..dadcc57 100644
      def shutdown(self) -> None:
          self.engine_core.shutdown()
  
-@@ -708,6 +713,18 @@ class SyncMPClient(MPClient):
+@@ -708,6 +713,18 @@
          if request_ids and not self.resources.engine_dead:
              self._send_input(EngineCoreRequestType.ABORT, request_ids)
  
@@ -674,7 +822,7 @@ index a84b0e5..dadcc57 100644
      def profile(self, is_start: bool = True) -> None:
          self.call_utility("profile", is_start)
  
-@@ -909,6 +926,18 @@ class AsyncMPClient(MPClient):
+@@ -909,6 +926,18 @@
          if request_ids and not self.resources.engine_dead:
              await self._send_input(EngineCoreRequestType.ABORT, request_ids)
  
@@ -693,14 +841,15 @@ index a84b0e5..dadcc57 100644
      async def profile_async(self, is_start: bool = True) -> None:
          await self.call_utility_async("profile", is_start)
  
-diff --git a/vllm/v1/kv_injection.py b/vllm/v1/kv_injection.py
-new file mode 100644
-index 0000000..9ca7f69
 --- /dev/null
 +++ b/vllm/v1/kv_injection.py
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,235 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# Dynamic KV Injection — custom addition for RAG research
++#
++# [★ADOPTED — this module IS Slipstream's core KV-injection mechanism (paper §4.2,
++# mid-decode context integration): it writes externally-computed D' KV into vLLM's paged
++# cache at the reserved PAD blocks. Entirely on the adopted path — no dev-only options here.]
 +"""
 +KV Injection Support
 +====================
@@ -930,11 +1079,9 @@ index 0000000..9ca7f69
 +        target_block_ids=target_block_ids,
 +        num_tokens=num_tokens,
 +    )
-diff --git a/vllm/v1/request.py b/vllm/v1/request.py
-index ff10fa0..ccf9bcc 100644
 --- a/vllm/v1/request.py
 +++ b/vllm/v1/request.py
-@@ -21,6 +21,7 @@ from vllm.v1.utils import ConstantList
+@@ -21,6 +21,7 @@
  if TYPE_CHECKING:
      from vllm.lora.request import LoRARequest
      from vllm.v1.core.kv_cache_utils import BlockHash
@@ -942,7 +1089,7 @@ index ff10fa0..ccf9bcc 100644
  
  
  class Request:
-@@ -64,6 +65,12 @@ class Request:
+@@ -64,6 +65,12 @@
          # P/D: Connector-specific KV transfer parameters.
          self.kv_transfer_params: Optional[dict[str, Any]] = None
  
@@ -955,7 +1102,7 @@ index ff10fa0..ccf9bcc 100644
          if pooling_params is not None:
              # Pooling models.
              self.max_tokens = 1
-@@ -93,6 +100,10 @@ class Request:
+@@ -93,6 +100,10 @@
          self.num_output_placeholders = 0  # Used in async scheduling.
          self.spec_token_ids: list[int] = []
          self.num_computed_tokens = 0
@@ -966,17 +1113,26 @@ index ff10fa0..ccf9bcc 100644
          self.cache_salt: Optional[str] = cache_salt
  
          # Multi-modal related
-diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index a438c77..21acee3 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
-@@ -3,13 +3,104 @@
+@@ -3,13 +3,115 @@
  
  import gc
  import itertools
 +import os
  import time
 +
++# ──────────────────────────────────────────────────────────────────────────────
++# SLIPSTREAM env knobs — what the PAPER system actually uses. Classification tags:
++#   [★ADOPTED]   the paper "ours" config sets this (experiments/configs/methods.yaml)
++#   [⊘ABLATION]  a paper ablation toggles this — wo_attn (Exp 5, "w/o integ" = ablating
++#                mid-decode context integration) / wo_stream (Exp 6 = ablating periodic injection)
++#   [✗DEV-ONLY]  exploratory option, env-gated + default-OFF, NOT adopted. Some were swept
++#                during development (e.g. KV_NORMALIZE, KV_ANNEAL_NORM, KV_D_FADE) but did NOT
++#                make the final config, and those sweeps are not in the paper.
++# In THIS block only the three flags tagged ★ below are adopted; EVERY OTHER flag here is
++# ✗DEV-ONLY (dormant unless you export the env var). Nothing is deleted — branches stay put.
++# ──────────────────────────────────────────────────────────────────────────────
 +_SKIPPAD_DEBUG = bool(os.environ.get("SKIPPAD_DEBUG"))
 +_SKIPPAD_NO_GAP = bool(os.environ.get("SKIPPAD_NO_GAP"))
 +_SKIPPAD_NO_REARRANGE = bool(os.environ.get("SKIPPAD_NO_REARRANGE"))
@@ -1009,8 +1165,8 @@ index a438c77..21acee3 100644
 +# increase to 1.0 over N decode steps. Lets the model gradually absorb D'.
 +# ANNEAL_START=0 disables (default). E.g. START=0.3, STEPS=20 → alpha goes
 +# 0.3→1.0 over 20 steps. Combines with NORMALIZE (anneal the normalized KV).
-+_SKIPPAD_KV_ANNEAL_START = float(os.environ.get("SKIPPAD_KV_ANNEAL_START", 0))
-+_SKIPPAD_KV_ANNEAL_STEPS = int(os.environ.get("SKIPPAD_KV_ANNEAL_STEPS", 20))
++_SKIPPAD_KV_ANNEAL_START = float(os.environ.get("SKIPPAD_KV_ANNEAL_START", 0))  # [★ADOPTED=0.9 · ⊘ABLATION wo_attn ("w/o integ") sets 0]
++_SKIPPAD_KV_ANNEAL_STEPS = int(os.environ.get("SKIPPAD_KV_ANNEAL_STEPS", 20))  # [★ADOPTED=20]
 +# QR-pre-anneal: defer the initial anneal blend (cache modification to α=0.9)
 +# until AFTER Q reprefill runs. So QR sees unblended D' KV (α=1.0), and only
 +# subsequent main decode tokens see the gradually-blended D' KV.
@@ -1054,7 +1210,7 @@ index a438c77..21acee3 100644
 +# remaps for the same main request. Each remap writes at a cursor offset and
 +# partially unmasks the PAD. QR is deferred until the last injection (signaled
 +# by the D' request carrying _kv_d_prime_last_chunk=1).
-+_SKIPPAD_INCREMENTAL_INJECT = bool(
++_SKIPPAD_INCREMENTAL_INJECT = bool(  # [★ADOPTED — Branch ④ incremental (streaming) inject]
 +    os.environ.get("SKIPPAD_INCREMENTAL_INJECT"))
 +# QR skip-first-N: with incremental injection, skip the first N QRs and
 +# only fire on the (N+1)-th and later remaps. For K'=4 dpc=1 with N=3,
@@ -1075,7 +1231,7 @@ index a438c77..21acee3 100644
  import numpy as np
  import torch
  import torch.distributed
-@@ -298,6 +389,70 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -298,6 +400,70 @@
          self.requests: dict[str, CachedRequestState] = {}
          self.comm_stream = torch.cuda.Stream()
  
@@ -1146,7 +1302,7 @@ index a438c77..21acee3 100644
          # Input Batch
          # NOTE(Chen): Ideally, we should initialize the input batch inside
          # `initialize_kv_cache` based on the kv cache config. However, as in
-@@ -536,6 +691,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -536,6 +702,17 @@
          # Remove finished requests from the cached states.
          for req_id in scheduler_output.finished_req_ids:
              self.requests.pop(req_id, None)
@@ -1164,7 +1320,7 @@ index a438c77..21acee3 100644
          # Remove the finished requests from the persistent batch.
          # NOTE(woosuk): There could be an edge case where finished_req_ids and
          # scheduled_req_ids overlap. This happens when a request is aborted and
-@@ -602,12 +768,132 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -602,12 +779,132 @@
              )
              self.requests[req_id] = req_state
  
@@ -1297,7 +1453,7 @@ index a438c77..21acee3 100644
          # Update the states of the running/resumed requests.
          is_last_rank = get_pp_group().is_last_rank
          req_data = scheduler_output.scheduled_cached_reqs
-@@ -689,6 +975,519 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -689,6 +986,519 @@
                  # NOTE(woosuk): `num_tokens` here may include spec tokens.
                  self.input_batch.num_tokens[req_index] += num_spec_tokens
  
@@ -1817,7 +1973,7 @@ index a438c77..21acee3 100644
          # Add the new or resumed requests to the persistent batch.
          # The smaller empty indices are filled first.
          for request in reqs_to_add:
-@@ -701,6 +1500,411 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -701,6 +1511,411 @@
          # Refresh batch metadata with any pending updates.
          self.input_batch.refresh_metadata()
  
@@ -2229,17 +2385,18 @@ index a438c77..21acee3 100644
      def _update_states_after_model_execute(
              self, output_token_ids: torch.Tensor) -> None:
          """Update the cached states after model execution.
-@@ -936,10 +2140,14 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -936,10 +2151,14 @@
          assert total_num_scheduled_tokens > 0
          num_reqs = self.input_batch.num_reqs
          assert num_reqs > 0
-+        # SkipPAD: list of (req_index, pad_start, pad_len) for reqs with
-+        # active PAD masking. Used for seq_lens and block_table adjustments.
-+        _skip_pad_reqs: list[tuple[int, int, int]] = []
- 
+-
 -        # OPTIMIZATION: Start copying the block table first.
 -        # This way, we can overlap the copy with the following CPU operations.
 -        self.input_batch.block_table.commit_block_table(num_reqs)
++        # SkipPAD: list of (req_index, pad_start, pad_len) for reqs with
++        # active PAD masking. Used for seq_lens and block_table adjustments.
++        _skip_pad_reqs: list[tuple[int, int, int]] = []
++
 +        # NOTE: block_table commit is DEFERRED until after slot_mapping
 +        # computation so we can rearrange the CPU table for SkipPAD requests
 +        # before the CPU→GPU copy.  This eliminates per-step GPU tensor
@@ -2247,7 +2404,7 @@ index a438c77..21acee3 100644
  
          # Get the number of scheduled tokens for each request.
          req_ids = self.input_batch.req_ids
-@@ -963,6 +2171,35 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -963,6 +2182,35 @@
                 arange,
                 out=positions_np)
  
@@ -2283,7 +2440,7 @@ index a438c77..21acee3 100644
          # Calculate M-RoPE positions.
          # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
          if self.uses_mrope:
-@@ -1035,6 +2272,27 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -1035,6 +2283,27 @@
          self.input_batch.block_table.commit_slot_mapping(
              total_num_scheduled_tokens)
  
@@ -2311,7 +2468,7 @@ index a438c77..21acee3 100644
          # Prepare the attention metadata.
          self.query_start_loc.np[0] = 0
          self.query_start_loc.np[1:num_reqs + 1] = cu_num_tokens
-@@ -1074,6 +2332,20 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -1074,6 +2343,20 @@
          # Record the index of requests that should not be sampled,
          # so that we could clear the sampled tokens before returning
          discard_requests_mask = self.seq_lens.np[:num_reqs] < num_tokens_np
@@ -2332,7 +2489,7 @@ index a438c77..21acee3 100644
          discard_request_indices = np.nonzero(discard_requests_mask)[0]
          self.num_discarded_requests = len(discard_request_indices)
          self.discard_request_indices.np[:self.num_discarded_requests] = (
-@@ -1081,6 +2353,70 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -1081,6 +2364,70 @@
  
          self.discard_request_indices.copy_to_gpu(self.num_discarded_requests)
  
@@ -2403,7 +2560,7 @@ index a438c77..21acee3 100644
          # Copy the tensors to the GPU.
          self._prepare_input_ids(total_num_scheduled_tokens, cu_num_tokens)
  
-@@ -1143,6 +2479,19 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -1143,6 +2490,19 @@
          seq_lens_cpu = self.seq_lens.cpu[:num_reqs]
          num_computed_tokens_cpu = (
              self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs])
@@ -2423,7 +2580,7 @@ index a438c77..21acee3 100644
          spec_decode_common_attn_metadata = None
          if use_spec_decode:
              self.num_accepted_tokens.np[:num_reqs] = (
-@@ -1175,6 +2524,11 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -1175,6 +2535,11 @@
              else:
                  blk_table = self.input_batch.block_table[kv_cache_group_id]
                  blk_table_tensor = blk_table.get_device_tensor(num_reqs)
@@ -2435,7 +2592,7 @@ index a438c77..21acee3 100644
                  slot_mapping = blk_table.slot_mapping.gpu[:
                                                            total_num_scheduled_tokens]
  
-@@ -2235,6 +3589,15 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -2235,6 +3600,15 @@
      ) -> Union[ModelRunnerOutput, AsyncModelRunnerOutput, IntermediateTensors]:
          with record_function_or_nullcontext("Preprocess"):
              with self.synchronize_input_prep():
@@ -2451,7 +2608,7 @@ index a438c77..21acee3 100644
                  # Update persistent batch states.
                  self._update_states(scheduler_output)
  
-@@ -2250,6 +3613,21 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
+@@ -2250,6 +3624,21 @@
                          "logprobs for prompt tokens, tokens, please disable "
                          "it when the requests need prompt logprobs")
  

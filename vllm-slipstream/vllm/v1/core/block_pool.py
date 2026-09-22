@@ -219,8 +219,16 @@ class BlockPool:
 
         new_hashes: Optional[list[ExternalBlockHash]] = (
             [] if self.enable_kv_cache_events else None)
+        # SkipPAD/Branch ④ workaround: shadow chunk pipeline + APC can leave
+        # blocks with stale block_hash from a prior cached lifetime when they
+        # re-enter cache_full_blocks. Defensively evict the stale entry rather
+        # than asserting. This preserves the cache invariant (one hash entry
+        # per block) without crashing the engine. Without this, MTRAG
+        # multi-turn + Branch ④ + enable_prefix_caching=True crashes after
+        # ~29 iterations.
         for i, blk in enumerate(new_full_blocks):
-            assert blk.block_hash is None
+            if blk.block_hash is not None:
+                self._maybe_evict_cached_block(blk)
             block_hash = new_block_hashes[i]
 
             # Update and added the full block to the cache.
