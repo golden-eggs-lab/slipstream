@@ -30,6 +30,9 @@ views; `annoy/lsh/flat_streaming` reuse `open_hnsw_with_views` from it.
   resumable JSONL writer.
 - **`eval_short_qa_common.py`** — shared EM / token-F1 + CoT-answer extraction for the short-QA
   benchmarks (NQ / TriviaQA / MTRAG).
+- **`util_sampler.py`** — measurement only (Experiment 17): with `SKIPPAD_UTIL_SAMPLE=1`,
+  `run_masked_pad_streaming_inject` adds the CPU time of the streaming search and NVML GPU
+  utilization over each request's generation window to its timings. Off by default.
 
 The actual KV-injection kernels live in `../vllm/` (`v1/kv_injection.py`,
 `v1/worker/gpu_model_runner.py`); this directory is the CPU-side + client half.

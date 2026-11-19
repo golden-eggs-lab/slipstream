@@ -69,6 +69,28 @@ hotpot_stream:
     max_d_prime: 64
   extra_args: "--type bridge"
 
+bamboogle:
+  # Bamboogle test split (125 two-hop questions): short-answer QA like HotpotQA, run through the
+  # same driver (--bench bamboogle; no supporting-fact titles, so recall is None). K, K' and
+  # nprobe_high are those Bamboogle uses in Experiment 7; nprobe_low=1 (at 4, full-context did not
+  # beat small-context for every LLM).
+  eval_script: experiments/benchmarks/eval_hotpot_stream.py
+  index: data/faiss_wiki/index.ivf
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 125
+  cot: false
+  primary_metric: tok_f1
+  secondary_metrics: [em]
+  category: rag_short
+  hyperparams:
+    nprobe_low: 1
+    nprobe_high: 64
+    top_k: 2
+    top_k_dp: 2
+    max_d_prime: 64
+  extra_args: "--bench bamboogle --type all --max-model-len 8192"
+
 asqa:
   eval_script: experiments/benchmarks/eval_asqa.py
   index: data/faiss_wiki/index.ivf
@@ -109,3 +131,27 @@ mtrag:
     max_d_prime: 224                           # calibrated p95 needs 211, round to 224 for headroom (3584 tokens)
   extra_args: "--multi-turn --max-model-len 8192"
   apc_safe: true                                # works post-fix; rare hang covered by resume
+
+topiocqa:
+  # TopiOCQA dev split, the first 1000 turns (80 conversations), in NQ-open's configuration
+  # (K=1, K'=2, nprobe 4/64; same Wikipedia index). History-aware retrieval for every method:
+  # the query is the last 4 history messages plus the question (env below).
+  eval_script: experiments/benchmarks/eval_topiocqa.py
+  index: data/faiss_wiki/index.ivf
+  doc_ids: data/faiss_wiki/doc_ids.txt
+  texts: data/faiss_wiki/texts.jsonl
+  n_examples: 1000
+  cot: false
+  primary_metric: tok_f1
+  secondary_metrics: [em, recall_d_dp]
+  category: rag_multiround
+  hyperparams:
+    nprobe_low: 4
+    nprobe_high: 64
+    top_k: 1
+    top_k_dp: 2
+    max_d_prime: 64
+  env:
+    SKIPPAD_CONV_RETRIEVAL: 1
+  extra_args: "--multi-turn --max-model-len 8192"
+  apc_safe: true

@@ -475,7 +475,7 @@ async def eval_example(
             from eval_common import run_masked_pad_streaming_inject
             # Chunk granularity for streaming inject. Default = nprobe_low
             # (byte-identical to prior behavior when env unset); override via
-            # SKIPPAD_SI_CHUNK_SIZE for Exp6 sensitivity sweep.
+            # SKIPPAD_SI_CHUNK_SIZE for the sensitivity study (Experiment 16).
             si_chunk_size = int(os.environ.get("SKIPPAD_SI_CHUNK_SIZE", nprobe_low))
             si_stable_check_step = max(1, si_chunk_size // 2)
             si_stable_window = int(os.environ.get("SKIPPAD_STREAMING_INJECT_STABLE_W", "2"))
@@ -644,6 +644,9 @@ def main():
     parser.add_argument("--doc-ids",       default="data/faiss_wiki/doc_ids.txt")
     parser.add_argument("--method",        default="skippad",
                         choices=["baseline", "static_seq", "skippad"])
+    parser.add_argument("--bench",         default="hotpot", choices=["hotpot", "bamboogle"],
+                        help="hotpot: HotpotQA fullwiki validation; bamboogle: Bamboogle test "
+                             "(125 two-hop questions, no supporting-fact titles, so recall is None)")
     parser.add_argument("--type",          default="all",
                         choices=["all", "bridge", "comparison"],
                         help="HotpotQA question type filter (default: all)")
@@ -738,9 +741,15 @@ def main():
     ))
     tokenizer = asyncio.get_event_loop().run_until_complete(engine.get_tokenizer())
 
-    print("Loading HotpotQA fullwiki validation...")
-    ds = datasets.load_dataset("hotpot_qa", "fullwiki", split="validation")
-    examples = list(ds)
+    if args.bench == "bamboogle":
+        print("Loading Bamboogle test...")
+        ds = datasets.load_dataset("chiayewken/bamboogle", split="test")
+        examples = [{"question": ex["Question"], "answer": ex["Answer"], "type": "2hop",
+                     "supporting_facts": {"title": []}} for ex in ds]
+    else:
+        print("Loading HotpotQA fullwiki validation...")
+        ds = datasets.load_dataset("hotpot_qa", "fullwiki", split="validation")
+        examples = list(ds)
     if args.type != "all":
         examples = [ex for ex in examples if ex["type"] == args.type]
     if args.stratified_sample and args.max_examples < len(examples):

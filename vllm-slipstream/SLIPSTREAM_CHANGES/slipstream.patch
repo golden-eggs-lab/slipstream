@@ -315,7 +315,7 @@
 +            self._d_prime_auto_remap[request.request_id] = (
 +                main_req_id, pad_blocks)
 +            # [★ADOPTED — "Method A" = shadow-attend-D (a.k.a. D'-attend-D), value 1;
-+            #  ⊘ABLATION: wo_attn (Exp 5, "w/o integ" — ablating mid-decode context integration)
++            #  ⊘ABLATION: wo_attn (Exp 10, "w/o integ" — ablating mid-decode context integration)
 +            #  sets SKIPPAD_SHADOW_ATTEND_D=0 to turn it off.]
 +            # Shadow-attend-D: also register for one-shot KV copy from main's
 +            # first pad_blocks blocks (containing D's KV) into shadow's first
@@ -1125,8 +1125,8 @@
 +# ──────────────────────────────────────────────────────────────────────────────
 +# SLIPSTREAM env knobs — what the PAPER system actually uses. Classification tags:
 +#   [★ADOPTED]   the paper "ours" config sets this (experiments/configs/methods.yaml)
-+#   [⊘ABLATION]  a paper ablation toggles this — wo_attn (Exp 5, "w/o integ" = ablating
-+#                mid-decode context integration) / wo_stream (Exp 6 = ablating periodic injection)
++#   [⊘ABLATION]  a paper ablation toggles this — wo_attn (Exp 10, "w/o integ" = ablating
++#                mid-decode context integration) / wo_stream (Exp 11 = ablating periodic injection)
 +#   [✗DEV-ONLY]  exploratory option, env-gated + default-OFF, NOT adopted. Some were swept
 +#                during development (e.g. KV_NORMALIZE, KV_ANNEAL_NORM, KV_D_FADE) but did NOT
 +#                make the final config, and those sweeps are not in the paper.

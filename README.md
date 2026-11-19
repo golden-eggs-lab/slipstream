@@ -39,15 +39,17 @@ slipstream-release/
 │   ├── flat_streaming.py        # Flat/brute resumable partition scan
 │   ├── ivf_retrieval.py         # IVF/FAISS retrieval: one-shot + resumable streaming (the shared retrieval layer)
 │   ├── eval_common.py           # THE shared harness: run_masked_pad_streaming_inject, [D][PAD][Q] split, periodic emission
-│   └── eval_short_qa_common.py  # shared EM/F1 + CoT-answer extraction
+│   ├── eval_short_qa_common.py  # shared EM/F1 + CoT-answer extraction
+│   └── util_sampler.py          # measurement only: CPU/GPU utilization over the generation window (Exp. 17)
 └── experiments/            # PART 3 — reproduce the paper (see experiments/README)
     ├── benchmarks/         # all eval drivers (shared import web; one per benchmark)
     ├── index_build/        # build the ANN indexes / corpora the drivers read
     ├── runners/            # config-driven launcher (run_exp.py) + aggregate → CSV
     ├── analysis/           # benchmark-agnostic result tools (report, quality judge)
     ├── configs/            # per-benchmark retrieval budgets K/K' (YAML = ground truth)
-    └── studies/            # dedicated code per paper experiment:
-        ├── cross-index/  piperag/  overhead/  db-scaling/  rope-shift/   # each a script
+    └── studies/            # dedicated code per paper experiment (see experiments/studies/README):
+        ├── cross-index/  precision/  replay/  piperag/  telerag/
+        ├── overhead/  load-balance/  db-scaling/  rope-shift/
         └── sensitivity/  ablation/                                       # README-only (drivers + config)
 ```
 
@@ -82,6 +84,9 @@ for the stock engine.
 - **Faithful ports** — the GraphRAG (KG2RAG) and PipeRAG comparison drivers are faithful ports of
   the respective methods' specifications; the streaming-retrieval state machines wrap the standard
   FAISS / Annoy / LSH libraries and change only the search-resumption logic.
+- **TeleRAG** — the comparison runs upstream TeleRAG (Apache-2.0) on vanilla vLLM 0.11.0 instead
+  of SGLang: `experiments/studies/telerag/` ships our changes as a patch against upstream commit
+  `7d477ac` plus the new driver files, not TeleRAG itself.
 
 ---
 
@@ -118,23 +123,30 @@ python experiments/benchmarks/eval_nq.py --help
 
 ## Experiments
 
-The paper's eleven experiments map to code as follows. Methods are selected via
+The paper's eighteen experiments map to code as follows. Methods are selected via
 `experiments/configs/methods.yaml`; the matrix experiments run through `runners/run_exp.py`, the
 rest are standalone under `experiments/studies/` (see `experiments/README.md`).
 
 | Paper experiment | Reproduce with |
 |---|---|
-| **1** — Across LLMs (main comparison) | `run_exp.py configs/main.yaml` → the `benchmarks/eval_*` drivers |
+| **1** — Across LLMs (main comparison; 5 LLMs incl. Mistral-Large-2, Standard-RAG benchmarks incl. Bamboogle and TopiOCQA, agent, GraphRAG) | `run_exp.py configs/main.yaml` → the `benchmarks/eval_*` drivers |
 | **2** — Across index families | `run_exp.py configs/cross_index.yaml`; aggregate via `studies/cross-index/` |
-| **3** — Multi-round QA task | `benchmarks/eval_mtrag_stream.py` (methods `piperag` / `ours_stale`) |
-| **4** — Periodic-retrieval, generation-as-query | `benchmarks/eval_piperag_{genq,hotpot}.py`; analysis in `studies/piperag/` |
-| **5** — Ablating **mid-decode context integration** (`w/o integ`) | method `wo_attn` in `methods.yaml` via `run_exp`; see `studies/ablation/` |
-| **6** — Ablating **periodic injection** | method `wo_stream` in `methods.yaml` via `run_exp`; see `studies/ablation/` |
-| **7** — Streaming-retrieval overhead | `studies/overhead/streaming_overhead.py` |
-| **8** — Injection overhead | derived from the Experiment-1 runs (per-token decode timing) |
-| **9** — Padding-memory overhead | reported as a table; no separate script |
-| **10** — Sensitivity study | `studies/sensitivity/sweep.sh` |
-| **11** — Scaling with datastore size | `studies/db-scaling/build_downsampled_corpus.py` + `run_exp` |
+| **3** — Recall and precision of the streamed records | `studies/precision/compute_recall_precision_curves.py --gold oneshot` |
+| **4** — Effect of precision on answer quality | `studies/replay/` (arm `clean --gold oneshot`) → `build_noise_ablation_latex.py --gold oneshot` |
+| **5** — Cardinality of the streamed records | `studies/replay/build_inject_count_latex.py`; controls: arms `cap` / `static_same` → `build_budget_latex.py` |
+| **6** — Multi-round QA task (vs. PipeRAG) | `benchmarks/eval_mtrag_stream.py`, `benchmarks/eval_topiocqa.py` (methods `ours` / `piperag` / `piperag_slip`, prefix caching off); TopiOCQA: `studies/piperag/run_topiocqa_table8.sh` |
+| **7** — Periodic-retrieval, generation-as-query (HotpotQA, Bamboogle) | `benchmarks/eval_piperag_{genq,hotpot}.py` (`--bench bamboogle`); analysis in `studies/piperag/` |
+| **8** — End-to-end comparison with TeleRAG | `studies/telerag/` (`SYSTEM=telerag` / `hyde_faiss`) → `compare_telerag.py` |
+| **9** — Slipstream as a plug-in for TeleRAG | `studies/telerag/` (`SYSTEM=teleslip`, controls `teleslip_noinj` / `teleslip_wait`) → `analyze_teleslip.py` |
+| **10** — Ablating **mid-decode context integration** (`w/o integ`) | method `wo_attn` in `methods.yaml` via `run_exp`; see `studies/ablation/` |
+| **11** — Ablating **periodic injection** | method `wo_stream` in `methods.yaml` via `run_exp`; see `studies/ablation/` |
+| **12** — Delivery order (H1) | `studies/replay/` (arms `orig` / `sorted` / `random`) → `build_order_ablation_latex.py` |
+| **13** — Injection timing (H2) | `studies/replay/` (`--delay-tokens`) → `build_timing_ablation_latex.py` |
+| **14** — Streaming-retrieval overhead | `studies/overhead/streaming_overhead.py` |
+| **15** — Injection overhead | derived from the Experiment-1 runs (per-token decode timing); the padding-memory table has no separate script |
+| **16** — Sensitivity study | `studies/sensitivity/sweep.sh` |
+| **17** — CPU–GPU utilization | `studies/load-balance/run_util_sweep.sh` → `util_summary.py` |
+| **18** — Scaling with datastore size | `studies/db-scaling/build_downsampled_corpus.py` + `run_exp` |
 
 The RoPE-shift justification table (design §, not a numbered experiment) is `studies/rope-shift/rope_shift.py`.
 
@@ -147,5 +159,9 @@ The RoPE-shift justification table (design §, not a numbered experiment) is `st
 - **Paths are currently absolute** to the original research environment
   (`/path/to/RAG/data/...`). Adjust them (or symlink a data root) before
   running the drivers.
+- **Datasets** are the public releases: Bamboogle is loaded from the Hugging Face hub
+  (`chiayewken/bamboogle`); TopiOCQA's dev split is expected at `data/topiocqa/topiocqa_valid.jsonl`.
+- **TeleRAG** (Experiments 8–9) needs an upstream TeleRAG checkout and its own environment with
+  vanilla vLLM 0.11.0; see `experiments/studies/telerag/README.md`.
 - **The earlier offline-KV / Milvus lineage is intentionally omitted** — the released code is
   the streaming (Branch-4) method described in the paper. It does not depend on that lineage.

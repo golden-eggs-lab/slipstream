@@ -930,7 +930,7 @@ async def run_masked_pad_streaming_inject(
     # [★ADOPTED] This IS Slipstream's periodic-injection consumer (paper §4.3): it lays out
     # [D][PAD][Q] and emits D' in periodic chunks mid-decode — the "ours" run path.
     if int(os.environ.get("SKIPPAD_NO_Q_REPREFILL", "0")):
-        do_qr = False          # [⊘ABLATION] wo_attn (Exp 5, "w/o integ") disables Q re-prefill — one prong of ablating mid-decode context integration. Default OFF.
+        do_qr = False          # [⊘ABLATION] wo_attn (Exp 10, "w/o integ") disables Q re-prefill — one prong of ablating mid-decode context integration. Default OFF.
     # Two independent toggles for prefix caching (default OFF on both →
     # bit-identical to historical behavior):
     #
@@ -966,6 +966,9 @@ async def run_masked_pad_streaming_inject(
 
     Requires SKIPPAD_INCREMENTAL_INJECT=1 env var on vLLM side.
     """
+    if os.environ.get("SKIPPAD_UTIL_SAMPLE") == "1":   # measurement only (Experiment 17): start the sampler before the window
+        from util_sampler import get_sampler
+        get_sampler()
     pad_id = 0
 
     if split_fn:
@@ -1163,6 +1166,14 @@ async def run_masked_pad_streaming_inject(
     if streaming_diag is not None:
         streaming_diag["chunk_log"] = chunk_log
 
+    # Measurement only, not part of the method (Experiment 17, CPU-GPU utilization;
+    # SKIPPAD_UTIL_SAMPLE=1, default off): hardware CPU / GPU utilization over the
+    # generation window, see util_sampler.py.
+    util = {}
+    if os.environ.get("SKIPPAD_UTIL_SAMPLE") == "1" and t_last_main:
+        from util_sampler import get_sampler
+        util = get_sampler().window(t0, t_last_main)
+
     return text, d_prime_doc_ids, {
         "ttft_ms":                  ttft_ms,
         "user_ttft_ms":             user_ttft_ms,
@@ -1177,6 +1188,7 @@ async def run_masked_pad_streaming_inject(
         "prompt_tokens":            len(prompt_ids),
         "token_logprobs":           token_logprobs,
         "chunk_log":                chunk_log,
+        **util,
     }
 
 

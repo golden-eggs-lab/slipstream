@@ -6,10 +6,10 @@
 
 | Method (in `methods.yaml`) | Paper | What it turns off |
 |---|---|---|
-| `wo_attn` | **Experiment 5** — ablating **mid-decode context integration** (labeled `w/o integ.`) | the integration itself: D′-attend-D + KV anneal + Q re-prefill all OFF. Periodic injection stays on, so streamed records are merely *present* in the cache, not *integrated* into the ongoing decode. |
-| `wo_stream` | **Experiment 6** — ablating **periodic injection** (labeled `without periodic injection`) | the periodic emission: one fresh blocking search at `nprobe_high`, injected ONCE at the end instead of in mid-flight batches. Mid-decode context integration stays on. |
+| `wo_attn` | **Experiment 10** — ablating **mid-decode context integration** (labeled `w/o integ.`) | the integration itself: D′-attend-D + KV anneal + Q re-prefill all OFF. Periodic injection stays on, so streamed records are merely *present* in the cache, not *integrated* into the ongoing decode. |
+| `wo_stream` | **Experiment 11** — ablating **periodic injection** (labeled `without periodic injection`) | the periodic emission: one fresh blocking search at `nprobe_high`, injected ONCE at the end instead of in mid-flight batches. Mid-decode context integration stays on. |
 
-**Experiment 6 (the chunk-cure figure)** compares the full method (`ours`, periodic injection)
+**Experiment 11 (the chunk-cure figure)** compares the full method (`ours`, periodic injection)
 against `wo_stream` (single deferred injection), with queries **stratified by D′ lateness** — the
 fraction of the answer already generated when that single deferred injection lands. Each x-axis
 bin is a different lateness stratum; within a bin the two bars are the same queries, one run with

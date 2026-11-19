@@ -123,8 +123,11 @@ def drop_pagecache(bench_cfg: dict) -> None:
               f"engine reuse via fresh process)", flush=True)
 
 
-def build_env(exp: dict, method_cfg: dict, llm_cfg: dict, gpu_str: str) -> dict:
+def build_env(exp: dict, method_cfg: dict, llm_cfg: dict, gpu_str: str,
+              bench_cfg: dict = None) -> dict:
     env = os.environ.copy()
+    # benchmark-level env first (e.g. TopiOCQA's history-aware retrieval), then the method's
+    env.update({str(k): str(v) for k, v in (bench_cfg or {}).get("env", {}).items()})
     env.update({str(k): str(v) for k, v in method_cfg.get("env", {}).items()})
     # Respect outer-set CUDA_VISIBLE_DEVICES (lets multi-GPU systems run
     # several run_exp.py processes in parallel on different GPUs).
@@ -227,7 +230,7 @@ def run_one_cell(exp: dict, bench: str, method: str, llm: str, mode: str,
     # GPU selection: TP=1 → single GPU; TP=2 → both
     gpu_str = "0" if llm_cfg.get("tp", 1) == 1 else "0,1"
 
-    env = build_env(exp, method_cfg, llm_cfg, gpu_str)
+    env = build_env(exp, method_cfg, llm_cfg, gpu_str, bench_cfg)
     # Pass max_d_prime as env var (eval scripts read SKIPPAD_MAX_D_PRIME if set)
     if hp.get("max_d_prime"):
         env["SKIPPAD_MAX_D_PRIME"] = str(hp["max_d_prime"])

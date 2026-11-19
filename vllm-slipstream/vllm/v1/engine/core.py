@@ -327,7 +327,7 @@ class EngineCore:
             self._d_prime_auto_remap[request.request_id] = (
                 main_req_id, pad_blocks)
             # [★ADOPTED — "Method A" = shadow-attend-D (a.k.a. D'-attend-D), value 1;
-            #  ⊘ABLATION: wo_attn (Exp 5, "w/o integ" — ablating mid-decode context integration)
+            #  ⊘ABLATION: wo_attn (Exp 10, "w/o integ" — ablating mid-decode context integration)
             #  sets SKIPPAD_SHADOW_ATTEND_D=0 to turn it off.]
             # Shadow-attend-D: also register for one-shot KV copy from main's
             # first pad_blocks blocks (containing D's KV) into shadow's first

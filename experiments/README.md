@@ -16,7 +16,8 @@ experiments/
 
 ### benchmarks/ — the eval drivers (produce per-query JSONL)
 One driver per benchmark; each runs the three methods (Small-context / Full-context / Slipstream):
-`eval_nq` `eval_triviaqa` `eval_asqa` `eval_hotpot_stream` `eval_mtrag_stream` (Standard RAG) ·
+`eval_nq` `eval_triviaqa` `eval_asqa` `eval_hotpot_stream` (HotpotQA; `--bench bamboogle` for Bamboogle)
+`eval_mtrag_stream` `eval_topiocqa` (Standard RAG; the last two multi-round) ·
 `eval_agent` (ReAct) · `eval_graphrag` + `kg2rag_build_kg` + `kg2rag_retrieval` (GraphRAG/KG2RAG) ·
 `eval_piperag_genq` + `eval_piperag_hotpot` (gen-as-query).
 They form an import web (`eval_agent → eval_piperag_hotpot → eval_piperag_genq`,
@@ -40,7 +41,8 @@ calibration) and `alce_citation_eval.py` (ASQA citation P/R).
   these numbers (result files are not shipped — this is a code release).
 
 ### studies/ — per-experiment code
-`cross-index` · `piperag` · `overhead` · `db-scaling` · `rope-shift` · `sensitivity` · `ablation`.
+`cross-index` · `precision` · `replay` · `piperag` · `telerag` · `ablation` · `overhead` · `sensitivity` ·
+`load-balance` · `db-scaling` · `rope-shift`.
 See `studies/README.md`. (Main comparison / sensitivity / ablation have no dedicated `.py` — they
 are the shared drivers + a config/method; their READMEs say which.)
 

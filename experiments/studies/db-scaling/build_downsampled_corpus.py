@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Exp7 (database-size scaling) — build stratified downsampled corpora at PipeRAG's
+Experiment 18 (scaling with datastore size) — build stratified downsampled corpora at PipeRAG's
 ratios {10%, 35%, 100%} (Figure 4: Small/Medium/Large DB).
 
   wiki (NQ/ASQA): no category field -> UNIFORM random sample. 100% = existing

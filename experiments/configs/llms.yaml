@@ -29,3 +29,10 @@ llama-70b:
   tp: 2
   gpu_mem_util: 0.85
   preferred_gpus: [0, 1]
+
+mistral-large:
+  display_name: "Mistral-Large-Instruct-2407"   # Mistral Large 2, 123B
+  model_path: /path/to/hf_cache/hub/models--mistralai--Mistral-Large-Instruct-2407/snapshots/a286006d554cb37a61d13c7ae61bc90cc1d372fc
+  tp: 2
+  gpu_mem_util: 0.93   # fp16 weights ~228 GiB over 2 x 140 GiB; 0.85 cannot hold them
+  preferred_gpus: [0, 1]

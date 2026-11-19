@@ -634,7 +634,7 @@ async def eval_example(
             from eval_common import run_masked_pad_streaming_inject
             # Chunk granularity for streaming inject. Default = nprobe_low
             # (byte-identical to prior behavior when env unset); override via
-            # SKIPPAD_SI_CHUNK_SIZE for Exp6 sensitivity sweep.
+            # SKIPPAD_SI_CHUNK_SIZE for the sensitivity study (Experiment 16).
             si_chunk_size = int(os.environ.get("SKIPPAD_SI_CHUNK_SIZE", nprobe_low))
             si_stable_check_step = max(1, si_chunk_size // 2)
             si_stable_window = int(os.environ.get("SKIPPAD_STREAMING_INJECT_STABLE_W", "2"))

@@ -9,8 +9,8 @@ import time
 # ──────────────────────────────────────────────────────────────────────────────
 # SLIPSTREAM env knobs — what the PAPER system actually uses. Classification tags:
 #   [★ADOPTED]   the paper "ours" config sets this (experiments/configs/methods.yaml)
-#   [⊘ABLATION]  a paper ablation toggles this — wo_attn (Exp 5, "w/o integ" = ablating
-#                mid-decode context integration) / wo_stream (Exp 6 = ablating periodic injection)
+#   [⊘ABLATION]  a paper ablation toggles this — wo_attn (Exp 10, "w/o integ" = ablating
+#                mid-decode context integration) / wo_stream (Exp 11 = ablating periodic injection)
 #   [✗DEV-ONLY]  exploratory option, env-gated + default-OFF, NOT adopted. Some were swept
 #                during development (e.g. KV_NORMALIZE, KV_ANNEAL_NORM, KV_D_FADE) but did NOT
 #                make the final config, and those sweeps are not in the paper.

@@ -1,0 +1,296 @@
+diff --git a/ragacc/arguments.py b/ragacc/arguments.py
+index 0393b7d..a58711f 100644
+--- a/ragacc/arguments.py
++++ b/ragacc/arguments.py
+@@ -20,8 +20,9 @@ def add_args_for_batch(parser):
+     parser.add_argument(
+         '--emb-model',
+         default="facebook/contriever-msmarco",
+-        choices=["facebook/contriever-msmarco", "google-bert/bert-base-uncased"],
+-        help='select the emb model used by the index',
++        help='select the emb model used by the index '
++             '(facebook/contriever-msmarco, google-bert/bert-base-uncased, '
++             'or a BGE model such as BAAI/bge-large-en-v1.5; a local path also works)',
+     )
+     parser.add_argument(
+         '--gpu-model',
+diff --git a/ragacc/index.py b/ragacc/index.py
+index c16a0bd..e9eeeb7 100644
+--- a/ragacc/index.py
++++ b/ragacc/index.py
+@@ -2,6 +2,7 @@
+ 
+ import time
+ import gc
++import threading
+ import os
+ import numpy as np
+ import torch
+@@ -97,6 +98,18 @@ class RAGAccIndex:
+ 
+         self.prefetch_runner = ThreadPoolExecutor(max_workers=128)
+ 
++        # CPU search of the missed clusters: TeleRAG's per-cluster torch matmul
++        # ("torch", the default), or faiss on the same IVF lists ("faiss", the
++        # engine Slipstream retrieves with).
++        self.faiss_cpu = None
++        if getattr(args, "cpu_search", "torch") == "faiss" and self.index_type == "ragacc" \
++                and not args.disable_retrieval:
++            self._faiss_cpu_owner = self.load_faiss_index(f"{self.index_load_dir}/{self.index_key}.index")
++            self.faiss_cpu = faiss.extract_index_ivf(self._faiss_cpu_owner)
++            self.faiss_cpu_centroids = self.faiss_cpu.quantizer.reconstruct_n(0, self.faiss_cpu.nlist)
++            # search_preassigned takes nprobe list slots; unused ones are -1, which faiss skips
++            self.faiss_cpu.nprobe = self.faiss_cpu.nlist
++
+     def change_cache_fraction(self, new_fraction):
+         """
+         Change the cache fraction for prefetching.
+@@ -597,6 +610,18 @@ class RAGAccIndex:
+ 
+         return dists, ids
+ 
++    def search_miss_cpu_faiss(self, miss_clusters, emb, topk):
++        """faiss scan of the missed IVF lists only (search_preassigned)."""
++        q = emb.numpy().astype(np.float32).reshape(1, -1)
++        miss = miss_clusters.cpu().numpy().astype(np.int64)
++        assign = np.full((1, self.faiss_cpu.nprobe), -1, dtype=np.int64)
++        coarse = np.zeros((1, self.faiss_cpu.nprobe), dtype=np.float32)
++        assign[0, :len(miss)] = miss
++        coarse[0, :len(miss)] = q[0] @ self.faiss_cpu_centroids[miss].T
++        D, I = self.faiss_cpu.search_preassigned(q, topk, assign, coarse)
++        keep = I[0] >= 0
++        return torch.from_numpy(D[0][keep]), torch.from_numpy(I[0][keep])
++
+     # search the miss clusters on CPU
+     def search_miss_cpu(self, miss_clusters, emb, topk):
+         if len(miss_clusters) == 0:
+@@ -604,14 +629,17 @@ class RAGAccIndex:
+ 
+         emb = emb.cpu()
+ 
+-        threads = []
+-        with ThreadPoolExecutor(max_workers=self.max_cpu_threads) as executor:
+-            for c_id in miss_clusters:
+-                threads.append(executor.submit(self.compute_dist_for_single_cluster_cpu, c_id, emb))
+-        wait(threads)
++        if self.faiss_cpu is not None:
++            dists_all, ids_all = self.search_miss_cpu_faiss(miss_clusters, emb, topk)
++        else:
++            threads = []
++            with ThreadPoolExecutor(max_workers=self.max_cpu_threads) as executor:
++                for c_id in miss_clusters:
++                    threads.append(executor.submit(self.compute_dist_for_single_cluster_cpu, c_id, emb))
++            wait(threads)
+ 
+-        dists_all = torch.cat([t.result()[0] for t in threads])
+-        ids_all = torch.cat([t.result()[1] for t in threads])
++            dists_all = torch.cat([t.result()[0] for t in threads])
++            ids_all = torch.cat([t.result()[1] for t in threads])
+ 
+         with torch.cuda.stream(self.miss_stream):
+             # move data to GPU for sorting if not disabled
+@@ -625,6 +653,54 @@ class RAGAccIndex:
+ 
+         return dists, ids
+ 
++    def search_split_start(self, emb, topk, nprobe):
++        """search_ragacc split in two, for one query (used by the Slipstream plug-in,
++        vllm_e2e/eval_telerag_slipstream.py). The CPU search of the missed clusters
++        runs in a background thread with faiss, one cluster at a time in nprobe
++        order, keeping a running top-k; the GPU search of the prefetched data runs
++        here. Returns as soon as the GPU search is done, with the GPU top-k, the CPU
++        top-k so far and how many missed clusters it covers. search_split_finish()
++        waits for the CPU thread and returns its final top-k. Merging both top-k
++        lists gives the result search_ragacc would return."""
++        assert emb.shape[0] == 1 and self.faiss_cpu is not None, "needs --cpu-search faiss"
++        t0 = time.perf_counter()
++        Iq = self.find_clusters(emb, nprobe=nprobe)[0]
++        miss = Iq[~torch.isin(Iq, self.prefetch_clusters)].cpu()
++        emb_cpu = emb.cpu()
++        lock = threading.Lock()
++        state = {"D": torch.empty(0), "I": torch.empty(0, dtype=torch.int64),
++                 "done": 0, "cpu_ms": 0.0}
++
++        def cpu_part():
++            for c in miss:
++                d, i = self.search_miss_cpu_faiss(c.reshape(1), emb_cpu, topk)
++                with lock:
++                    D, I = torch.cat([state["D"], d]), torch.cat([state["I"], i])
++                    order = torch.argsort(-D)[:topk]
++                    state["D"], state["I"] = D[order], I[order]
++                    state["done"] += 1
++            state["cpu_ms"] = (time.perf_counter() - t0) * 1000
++
++        thread = threading.Thread(target=cpu_part, daemon=True)
++        thread.start()
++        self._split = (thread, state)
++        if self.n_prefetch > 0:
++            d_gpu, i_gpu = self.search_prefetch_gpu(emb, topk)
++            gpu = (d_gpu[0].cpu().tolist(), i_gpu[0].cpu().tolist())
++        else:
++            gpu = ([], [])
++        gpu_ms = (time.perf_counter() - t0) * 1000
++        with lock:
++            partial = (state["D"].tolist(), state["I"].tolist())
++            done = state["done"]
++        return {"gpu": gpu, "cpu_partial": partial, "cpu_done": done,
++                "n_miss": int(miss.numel()), "nprobe": int(Iq.numel()), "gpu_ms": gpu_ms}
++
++    def search_split_finish(self):
++        thread, state = self._split
++        thread.join()
++        return {"cpu": (state["D"].tolist(), state["I"].tolist()), "cpu_ms": state["cpu_ms"]}
++
+     def merge_search_results(self, d_gpu, i_gpu, d_cpu, i_cpu, topk):
+         batch = d_gpu.shape[0]
+ 
+diff --git a/ragacc/index_args.py b/ragacc/index_args.py
+index 3b36a8c..92b7690 100644
+--- a/ragacc/index_args.py
++++ b/ragacc/index_args.py
+@@ -1,7 +1,7 @@
+ import argparse
+ import dataclasses
+ 
+-from sglang.srt.server_args import ServerArgs
++from .vllm_utils import LLMServerArgs
+ 
+ @dataclasses.dataclass
+ class IndexArgs:
+@@ -84,6 +84,13 @@ class IndexArgs:
+             action='store_true',
+             default=False
+         )
++        parser.add_argument(
++            '--cpu-search',
++            choices=['torch', 'faiss'],
++            default='torch',
++            help='CPU search of the clusters missing from the GPU buffer: '
++                 'per-cluster torch matmul (original) or faiss.'
++        )
+         parser.add_argument(
+             '--disable-gpu-sort', 
+             action='store_true',
+@@ -129,12 +136,11 @@ class IndexArgs:
+             help='Whether to run on CPU only.'
+         )
+ 
+-        ServerArgs.add_cli_args(parser)
++        LLMServerArgs.add_cli_args(parser)
+ 
+     @classmethod
+-    def get_sglang_args(cls, args: argparse.Namespace):
+-        sglang_args = ServerArgs.from_cli_args(args)
+-        return sglang_args
++    def get_llm_args(cls, args: argparse.Namespace):
++        return LLMServerArgs.from_cli_args(args)
+ 
+     @classmethod
+     def from_cli_args(cls, args: argparse.Namespace):
+diff --git a/ragacc/llm_serving.py b/ragacc/llm_serving.py
+index 2a6e050..f03ac83 100644
+--- a/ragacc/llm_serving.py
++++ b/ragacc/llm_serving.py
+@@ -1,5 +1,4 @@
+-from .sglang_utils import (load_model, prepare_llm_inputs,
+-                           prepare_synthetic_llm_inputs_batch, extend, decode)
++from .vllm_utils import load_model, sim_generate_batch
+ from .index_args import IndexArgs
+ 
+ class RAGAccLLM:
+@@ -7,29 +6,14 @@ class RAGAccLLM:
+         self.disable_llm = args.disable_llm
+         if not self.disable_llm:
+             print("Loading LLM model")
+-            llm_args = IndexArgs.get_sglang_args(args)
+-            self.model_runner, self.tokenizer = load_model(
++            llm_args = IndexArgs.get_llm_args(args)
++            self.llm, self.tokenizer = load_model(
+                 llm_args, 0, args.nccl_port
+             )
+ 
+     def llm_sim_generate_batch(self, batch_size, input_lens, output_lens):
+         assert not self.disable_llm, "LLM is disabled."
+ 
+-        reqs = prepare_synthetic_llm_inputs_batch(
+-            batch_size, input_lens, output_lens
++        return sim_generate_batch(
++            self.llm, batch_size, input_lens, output_lens
+         )
+-
+-        # Clear the pools.
+-        self.model_runner.req_to_token_pool.clear()
+-        self.model_runner.token_to_kv_pool.clear()
+-
+-        max_output_len = max(output_lens)
+-
+-        outputs = []
+-        next_token_ids, output, batch = extend(reqs, self.model_runner)
+-        outputs.append(output)
+-        for i in range(max_output_len):
+-            next_token_ids, output = decode(next_token_ids, batch, self.model_runner)
+-            outputs.append(output)
+-        return outputs
+-
+diff --git a/ragacc/ragacc.py b/ragacc/ragacc.py
+index a80689d..ace2fa9 100644
+--- a/ragacc/ragacc.py
++++ b/ragacc/ragacc.py
+@@ -36,7 +36,7 @@ from .services import (
+     RETRIEVAL_RESIZE_CACHE_REQUEST, RETRIEVAL_GET_CACHE_CLUSTERS_OVERLAP_SIM_REQUEST,
+     RETRIEVAL_CHANGE_NUM_GPU_REQUEST, SHUTDOWN_REQUEST,
+ )
+-from .sglang_utils import prepare_synthetic_llm_inputs_batch
++from .vllm_utils import prepare_synthetic_llm_inputs_batch
+ from .zmq_utils import async_send_recv
+ 
+ 
+@@ -60,6 +60,9 @@ class RAGAcc:
+             self.llm_tokenizer = transformers.AutoTokenizer.from_pretrained(args.tokenizer_model_path, use_fast=True)
+         self.emb_model = BertModel.from_pretrained(args.emb_model).to(self.device)
+         self.emb_tokenizer = transformers.AutoTokenizer.from_pretrained(args.emb_model)
++        # Contriever uses mean pooling. BGE uses CLS pooling plus L2 norm, the
++        # same as SentenceTransformer(...).encode(normalize_embeddings=True).
++        self.emb_pooling = "cls" if "bge" in args.emb_model.lower() else "mean"
+         self.embed_dim = args.embed_dim
+         self.disable_bench_llm = args.disable_bench_llm
+         self.sim_multi_gpu = args.sim_multi_gpu
+@@ -140,7 +143,10 @@ class RAGAcc:
+         tokens = self.emb_tokenizer(txt, padding=True, truncation=True, return_tensors="pt")
+         if not self.cpu_only:
+             tokens = tokens.to(self.emb_model.device)
+-        emb = self.emb_model(**tokens).last_hidden_state.mean(dim=1)
++        hidden = self.emb_model(**tokens).last_hidden_state
++        if self.emb_pooling == "cls":
++            return torch.nn.functional.normalize(hidden[:, 0], dim=-1)
++        emb = hidden.mean(dim=1)
+         return emb
+ 
+     def find_clusters(self, emb, nprobe):
+diff --git a/ragacc/services.py b/ragacc/services.py
+index 0e4c511..65772b5 100644
+--- a/ragacc/services.py
++++ b/ragacc/services.py
+@@ -31,6 +31,8 @@ RAG_WARM_UP_REQUEST                                 = 14
+ RAG_TXT_TO_EMB_REQUEST                              = 15
+ RAG_CLEAR_ALL_PREFETCH_DATA_REQUEST                 = 16
+ RAG_UPDATE_NPROBE_REQUEST                           = 17
++RETRIEVAL_SEARCH_SPLIT_START_REQUEST                = 18
++RETRIEVAL_SEARCH_SPLIT_FINISH_REQUEST               = 19
+ 
+ @dataclass
+ class Request:
+@@ -310,6 +312,13 @@ class RetrievalService(Service):
+         elif data.type == RETRIVAL_CHANGE_CACHE_FRACTION_REQUEST:
+             self.index.change_cache_fraction(data.args['fraction'])
+             return Reply(status=REPLY_STATUS_OK)
++        elif data.type == RETRIEVAL_SEARCH_SPLIT_START_REQUEST:
++            data = self.index.search_split_start(
++                data.args['emb'].to(self.device), data.args['topk'], data.args['nprobe'],
++            )
++            return Reply(status=REPLY_STATUS_OK, data=data)
++        elif data.type == RETRIEVAL_SEARCH_SPLIT_FINISH_REQUEST:
++            return Reply(status=REPLY_STATUS_OK, data=self.index.search_split_finish())
+         raise ValueError(f"Unknown request type: {data.type}")
+ 
+ 

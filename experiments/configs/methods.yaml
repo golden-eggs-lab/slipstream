@@ -17,7 +17,7 @@ static_seq:
     SKIPPAD_INJECTION_AWARE_APC: 1
   # D + D' retrieved upfront, single forward pass
 
-# ── Exp 2: PipeRAG conceptual baseline (multi-round). Pipelined stale-prefetch,
+# ── Experiment 6 (multi-round QA): PipeRAG conceptual baseline. Pipelined stale-prefetch,
 # NO mid-stream injection: turn N = fresh D_N + STALE D'_{N-1} (prefetched during
 # turn N-1) prefilled together → generate; D'_N prefetched off-path for turn N+1.
 # Compare vs `ours` on MTRAG (multi-turn): ours injects FRESH D' this turn at lower
@@ -39,11 +39,13 @@ ours:
     SKIPPAD_STREAMING_INJECT_NO_STABLE: 1    # No early stop
     SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1   # OLD linear K' ramp
 
-# ── Exp 2: ours + multi-round stale-inject (= ours, augmented). On top of the fresh
-# per-round D' inject, ALSO inject the PREVIOUS round's docs (stale but multi-round-
-# correlated) into the inject stream — off-path, TTFT-lossless free context that
-# prefill-bound PipeRAG cannot match. Single-turn benches → no stale → == ours.
-ours_stale:
+# ── Experiment 6 (multi-round QA, Table 8): PipeRAG+Slipstream. On top of `ours`:
+#    SKIPPAD_MULTIROUND_STALE_INJECT=1 keeps each round's records (D ∪ fresh D') per conversation;
+#    SKIPPAD_STALE_PREFILL=1 prefills, in the next round, the K' highest-scoring of them not already
+#    in that round's D (PipeRAG's stale prefetch budget) instead of injecting them, so only the
+#    round's fresh D' is injected. Table 8 runs ours / piperag / piperag_slip with
+#    SKIPPAD_INJECTION_AWARE_APC=0 (prefix caching off) for a fair TTFT comparison.
+piperag_slip:
   method_arg: skippad
   env:
     SKIPPAD_INJECTION_AWARE_APC: 1
@@ -54,14 +56,15 @@ ours_stale:
     SKIPPAD_STREAMING_INJECT: 1
     SKIPPAD_STREAMING_INJECT_NO_STABLE: 1
     SKIPPAD_STREAMING_INJECT_GRADUAL_KP: 1
-    SKIPPAD_MULTIROUND_STALE_INJECT: 1       # inject previous round's docs too
+    SKIPPAD_MULTIROUND_STALE_INJECT: 1
+    SKIPPAD_STALE_PREFILL: 1
 
 # ── Ablation methods (qwen-32b only). Same config as `ours`, one component off.
-#    wo_attn  = Experiment 5, "w/o integ"  (ablates mid-decode context integration)
-#    wo_stream = Experiment 6              (ablates periodic injection)
+#    wo_attn  = Experiment 10, "w/o integ"  (ablates mid-decode context integration)
+#    wo_stream = Experiment 11             (ablates periodic injection)
 # Both keep STREAMING_INJECT=1 → route through the APC-safe streaming-inject path.
 wo_attn:
-  # Exp 5 "w/o integ" — ablates mid-decode context integration:
+  # Exp 10 "w/o integ" — ablates mid-decode context integration:
   # D'-attend-D (Method A) + KV anneal + Q re-prefill all OFF. Streamed records stay
   # merely present in the cache, not integrated. Periodic injection UNCHANGED (isolates integration).
   method_arg: skippad
@@ -77,7 +80,7 @@ wo_attn:
     SKIPPAD_NO_Q_REPREFILL: 1               # Q re-prefill OFF
 
 wo_stream:
-  # Exp 6 — ablates periodic injection: D' from ONE fresh blocking search at nprobe_high
+  # Exp 11 — ablates periodic injection: D' from ONE fresh blocking search at nprobe_high
   # (no mid-flight return), injected ONCE at the end. Mid-decode context integration UNCHANGED.
   method_arg: skippad
   env:

@@ -1,14 +1,14 @@
-# Exp B: cross-index sweep (HNSW / Annoy / LSH). IVF = reuse exp1.
+# Experiment 2: cross-index sweep (HNSW / Annoy / LSH). IVF = reuse Experiment 1.
 exp_id: exp_xindex
-description: "Exp B — 3 ablation benches across HNSW/Annoy/LSH indexes (qwen-32b first)"
+description: "Experiment 2 — NQ-open / ASQA / MTRAG across HNSW/Annoy/LSH indexes (qwen-32b)"
 
 benchmarks_yaml: benchmarks_xindex.yaml
 methods_yaml: methods.yaml
 llms_yaml: llms.yaml
 
 benchmarks: []
-methods:    []
-llms:       []
+methods:    [baseline, static_seq, ours]   # Experiment 2: Small-context, Full-context, Slipstream
+llms:       [qwen-32b]   # Experiment 2 uses qwen-32b
 
 # Warm only (quality + latency); cold not needed for the index-agnostic frontier.
 runs_per_cell:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Exp 5.1 — Streaming Overhead, retrieval-only, ACROSS INDEX TYPES.
+"""Experiment 14 — Streaming-retrieval overhead, retrieval-only, ACROSS INDEX TYPES.
 
 For NQ/ASQA/MTRAG queries, on each index type (IVF / HNSW / Annoy / LSH), compare
 ONE-SHOT retrieval vs STREAMING (incremental advance) over a search-budget sweep:
@@ -274,7 +274,7 @@ def main():
                     if c == 0: ax.set_ylabel(f"{it}\n{ylab}", fontsize=9)
                     ax.set_xlabel(td["axis"], fontsize=8)
                     if r == 0 and c == 0: ax.legend(fontsize=8)
-            fig.suptitle(f"Exp 5.1 Streaming Overhead — ({'a' if idx==0 else 'b'}) {metric}", fontsize=13)
+            fig.suptitle(f"Experiment 14 Streaming-retrieval overhead — ({'a' if idx==0 else 'b'}) {metric}", fontsize=13)
             fig.tight_layout(rect=[0, 0, 1, 0.98]); fig.savefig(OUT / fn, dpi=110)
             print(f"Wrote {OUT/fn}", flush=True)
     except Exception as e:

@@ -7,7 +7,8 @@ them via different configs / CLI args.
 
 | File | Benchmark / role |
 |---|---|
-| `eval_nq.py` · `eval_triviaqa.py` · `eval_asqa.py` · `eval_hotpot_stream.py` · `eval_mtrag_stream.py` | Standard-RAG eval drivers (NQ · TriviaQA · ASQA · HotpotQA · MTRAG) |
+| `eval_nq.py` · `eval_triviaqa.py` · `eval_asqa.py` · `eval_hotpot_stream.py` · `eval_mtrag_stream.py` | Standard-RAG eval drivers (NQ · TriviaQA · ASQA · HotpotQA · MTRAG); `eval_hotpot_stream.py --bench bamboogle` runs Bamboogle |
+| `eval_topiocqa.py` | TopiOCQA (multi-round, history-aware retrieval with `SKIPPAD_CONV_RETRIEVAL=1`); also runs PipeRAG / PipeRAG+Slipstream for Experiment 6 |
 | `eval_agent.py` | Agentic eval driver (ReAct over HotpotQA-fullwiki) |
 | `eval_graphrag.py` | GraphRAG (KG2RAG) eval driver |
 | `eval_piperag_genq.py` · `eval_piperag_hotpot.py` | gen-as-query drivers (RETRO / PipeRAG comparison) |

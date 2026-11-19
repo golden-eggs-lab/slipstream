@@ -10,7 +10,7 @@ llms_yaml: llms.yaml
 # Cells to evaluate (cartesian product of these axes is full sweep)
 # Set as empty list [] to mean "all from yaml"
 benchmarks: []     # default: all benches in benchmarks.yaml
-methods:    []     # default: all methods in methods.yaml
+methods:    [baseline, static_seq, ours]   # Experiment 1: Small-context, Full-context, Slipstream
 llms:       []     # default: all llms in llms.yaml
 
 # Each cell runs in 2 modes: cold (drop pagecache + fresh process) + warm (same engine)
