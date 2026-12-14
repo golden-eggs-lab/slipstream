@@ -1,4 +1,22 @@
-# Slipstream — Pipelined Query Processing for RAG over Vector Databases
+# Slipstream: Pipelined Query Processing for Retrieval-Augmented Generation over Vector Databases
+
+**Paper:** Slipstream: Pipelined Query Processing for Retrieval-Augmented Generation over Vector Databases (SIGMOD 2027) · [PDF](paper/Slipstream.pdf)
+
+**Authors:** Yichen Liu, Caiwen Ding, Chang Ge (University of Minnesota)
+
+This repository contains the source code and experiment scripts for reproducing the results in our SIGMOD 2027 paper.
+
+---
+
+## Abstract
+
+Retrieval-augmented generation (RAG) is a heterogeneous query-processing pipeline in which approximate nearest-neighbor search over a vector database supplies records to a decoder-only large language model. Current systems place a blocking boundary between retrieval and generation: retrieval must complete before prefill and decoding begin. This serialized execution underutilizes the CPU and GPU and forces a choice between low-latency small-context execution and higher-quality full-context execution.
+
+We present Slipstream, which pipelines retrieval and generation within a single RAG request. Slipstream starts generation from the small-context result, resumes the same ANN search during decoding, and streams additional records into the in-flight generation. A budget-driven policy coordinates the two subsystems using logical search progress. Across standard RAG, GraphRAG, and agentic workloads, five LLMs, and four ANN index families, Slipstream reduces latency over full-context execution by 1.1–4.5× while recovering, on average, 83% of the answer-quality gap between small-context and full-context execution.
+
+---
+
+## Overview
 
 **Slipstream overlaps retrieval and generation *within a single RAG request*.**
 
